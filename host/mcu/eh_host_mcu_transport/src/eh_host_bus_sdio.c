@@ -42,6 +42,7 @@
 
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 
 #include "eh_host_port_err.h"
 #include "eh_host_port_dma.h"
@@ -1867,8 +1868,17 @@ static void sdio_process_rx_task(void *pvParameters)
 		} else if((buf_handle->if_type == ESP_STA_IF) ||
 				(buf_handle->if_type == ESP_AP_IF)) {
 				if (chan_arr[buf_handle->if_type] && chan_arr[buf_handle->if_type]->rx) {
-					/* TODO: abstract heap_caps_malloc */
-					uint8_t * copy_payload = (uint8_t *)malloc(buf_handle->payload_len);
+					/* The network stack may retain this copy after the DMA frame
+					 * is released. Prefer external byte-addressable RAM so
+					 * queued Wi-Fi RX payloads do not exhaust internal RAM.
+					 * This allocation is CPU-only, not a SDIO DMA buffer. */
+					uint8_t *copy_payload = NULL;
+#if defined(CONFIG_SPIRAM) && CONFIG_SPIRAM
+					copy_payload = heap_caps_malloc(buf_handle->payload_len,
+							MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
+					if (!copy_payload)
+						copy_payload = malloc(buf_handle->payload_len);
 					assert(buf_handle->payload_len);
 					assert(buf_handle->payload);
 					if (!copy_payload) {
