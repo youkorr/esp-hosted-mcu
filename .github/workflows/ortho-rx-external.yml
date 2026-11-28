@@ -26,7 +26,7 @@ jobs:
             memory: sram_preferred
             memory_value: 1
             slots: 2
-            diagnostics: 'true'
+            diagnostics: 'false'
           - engine: 'y'
             enabled: 'true'
             affinity: split
@@ -112,7 +112,12 @@ jobs:
             grep -Fx '# CONFIG_PORTALL_P4_RX_ENGINE is not set' "$BUILD/sdkconfig.ortho-rx-diag-ci"
           fi
           grep -Fx 'CONFIG_ESP_HOSTED_HOST_SDIO_RX_STREAMING_MODE=y' "$BUILD/sdkconfig.ortho-rx-diag-ci"
+          if [ '${{ matrix.diagnostics }}' = true ]; then
+            grep -Fx 'CONFIG_ORTHO_RX_DIAGNOSTICS=y' "$BUILD/sdkconfig.ortho-rx-diag-ci"
+          else
+            grep -Fx '# CONFIG_ORTHO_RX_DIAGNOSTICS is not set' "$BUILD/sdkconfig.ortho-rx-diag-ci"
+          fi
           grep -E '^CONFIG_LOG_(DEFAULT_LEVEL|MAXIMUM_LEVEL|VERSION)' "$BUILD/sdkconfig.ortho-rx-diag-ci"
           ELF=$(find ci-p4 -name firmware.elf -print -quit)
           test -n "$ELF"
-          python3 -c 'import sys; data=open(sys.argv[1], "rb").read(); assert all(s in data for s in (b"portall.p4", b"affinity=", b"core0=", b"core1=", b"ortho_rx profile=", b"ortho_rx stage=", b"ortho_rx engine=", b"direct_pkts=")), "Ortho RX diagnostics absent from ELF"' "$ELF"
+          python3 -c 'import sys; data=open(sys.argv[1], "rb").read(); expected=sys.argv[2]=="true"; markers=(b"ortho_rx.sdio", b"affinity=", b"ortho_rx stage=", b"ortho_rx engine=", b"direct_pkts="); assert all((s in data)==expected for s in markers), "Unexpected Ortho RX diagnostic strings in ELF"' "$ELF" '${{ matrix.diagnostics }}'

@@ -27,7 +27,7 @@ ortho_rx:
   affinity: core0
   memory: sram_preferred
   staging_slots: 2
-  diagnostics: true
+  diagnostics: false
   update_interval: 10s
 ```
 
@@ -41,14 +41,16 @@ dependency, not a second Wi-Fi driver. Streaming RX is selected automatically.
 | affinity | scheduler / core0 / split | unpinned / all SDIO workers on core 0 / read-write core 0, drain-Wi-Fi core 1 |
 | memory | existing / sram_preferred | existing allocator / prefer internal DMA RAM, fallback if needed |
 | staging_slots | 1–8 | reusable SDIO staging slots; 2 recommended |
-| diagnostics | true / false | enable native ESPHome periodic snapshot log |
+| diagnostics | true / false | compile in experimental timing, counters and periodic logs (default false) |
 | update_interval | time | snapshot interval, default 10s |
 
-The driver still emits its activity-driven native IDF diagnostics at INFO
-(tag portall.p4); diagnostics:false disables only the ESPHome snapshot.
-Set framework.log_level: INFO for driver logs. The internal SDK flags and
-driver log tags retain their historical names to keep the tested driver
-byte-for-byte identical. SRAM preference is not a guarantee; check sram_mask.
+Diagnostics are compiled out by default: no added per-packet timing calls,
+telemetry atomics or periodic experimental log output. The standard
+ESP-Hosted warnings and errors remain unchanged. Enable diagnostics: true
+for native ESPHome snapshots (ortho_rx) and driver logs (ortho_rx.sdio).
+Set framework.log_level: INFO for those reports. Internal SDK flags retain
+their historical names to minimize changes to the tested data path.
+SRAM preference is not a guarantee; check sram_mask.
 The tested profile uses two slots; larger rings and split affinity need
 hardware validation. No TCP, JPEG, graphics, application priorities, bus speed
 or C6 firmware changes are made by this component.
@@ -64,7 +66,7 @@ original dependency configuration.
 The underlying driver can already be used without ESPHome. Pin the
 espressif/esp_hosted dependency to Git repository
 https://github.com/youkorr/esp-hosted-mcu.git at
-4419dc1c90b501bc26710d00246c728e196d89e5 (use a project-local dependency
+2893e61beaaed4bc44ddfeb5c3f8855d175f437a (use a project-local dependency
 override if another component requests the registry version).
 Use an existing ESP-Hosted SDIO streaming example/configuration and set:
 
@@ -74,6 +76,7 @@ CONFIG_PORTALL_P4_RX_ENGINE=y
 CONFIG_PORTALL_P4_SDIO_AFFINITY=1
 CONFIG_PORTALL_P4_RX_SRAM=1
 CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS=2
+# CONFIG_ORTHO_RX_DIAGNOSTICS is not set
 ```
 
 The ESPHome wrapper is not required. This is not yet a separately published
@@ -84,7 +87,7 @@ must be compiled and validated in the target application.
 
 CI compiles minimal ESPHome Wi-Fi configurations without Portall or LVGL:
 legacy path, recommended SRAM profile, split affinity with four slots.
-It checks the selected SDK options, pinned driver files and ELF diagnostics.
+It checks the selected SDK options, pinned driver files and presence or absence of ELF diagnostics.
 Compilation is not hardware validation. For hardware tests compare the same
 workload, TCP/UDP throughput, memory pressure, latency and error counters.
 Report SDK version, board, coprocessor firmware, SDIO settings, profile and logs.

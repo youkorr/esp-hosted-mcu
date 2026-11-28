@@ -5,7 +5,7 @@
 #include "esp_heap_caps.h"
 #include <cinttypes>
 
-#if defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_IDF_TARGET_ESP32P4
+#if defined(CONFIG_ORTHO_RX_DIAGNOSTICS) && CONFIG_ORTHO_RX_DIAGNOSTICS
 extern "C" void portall_ortho_rx_snapshot(uint32_t out[8]);
 #endif
 
@@ -14,13 +14,13 @@ namespace ortho_rx {
 
 class OrthoRx : public PollingComponent {
  public:
-  void set_diagnostics(bool enabled) { diagnostics_ = enabled; }
   void dump_config() override {
+#if defined(CONFIG_ORTHO_RX_DIAGNOSTICS) && CONFIG_ORTHO_RX_DIAGNOSTICS
     ESP_LOGCONFIG("ortho_rx", "Ortho RX diagnostics (native ESPHome)");
+#endif
   }
   void update() override {
-#if defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_IDF_TARGET_ESP32P4
-    if (!diagnostics_) return;
+#if defined(CONFIG_ORTHO_RX_DIAGNOSTICS) && CONFIG_ORTHO_RX_DIAGNOSTICS
     uint32_t v[8]{};
     portall_ortho_rx_snapshot(v);
     const uint32_t now = millis();
@@ -43,7 +43,6 @@ class OrthoRx : public PollingComponent {
 #endif
   }
  private:
-  bool diagnostics_{true};
   uint32_t last_[8]{};
   uint32_t last_ms_{0};
   bool have_last_{false};

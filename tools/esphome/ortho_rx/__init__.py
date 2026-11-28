@@ -21,6 +21,7 @@ OPTIONS = (
     "CONFIG_ESP_HOSTED_HOST_SDIO_RX_STREAMING_MODE",
     "CONFIG_ESP_HOSTED_HOST_SDIO_RX_NONE",
     "CONFIG_ESP_HOSTED_HOST_SDIO_RX_MAX_SIZE",
+    "CONFIG_ORTHO_RX_DIAGNOSTICS",
 )
 CONFIG_SCHEMA = cv.All(
     cv.Schema({
@@ -29,7 +30,7 @@ CONFIG_SCHEMA = cv.All(
         cv.Optional("affinity", default="core0"): cv.one_of(*AFFINITY, lower=True),
         cv.Optional("memory", default="sram_preferred"): cv.one_of(*MEMORY, lower=True),
         cv.Optional("staging_slots", default=2): cv.int_range(min=1, max=8),
-        cv.Optional("diagnostics", default=True): cv.boolean,
+        cv.Optional("diagnostics", default=False): cv.boolean,
     }).extend(cv.polling_component_schema("10s")),
     esp32.only_on_variant(supported="ESP32P4"),
 )
@@ -55,6 +56,6 @@ async def to_code(config):
     esp32.add_idf_sdkconfig_option(OPTIONS[2], config["single_copy"])
     esp32.add_idf_sdkconfig_option(OPTIONS[3], config["staging_slots"])
     esp32.add_idf_sdkconfig_option(OPTIONS[4], True)
+    esp32.add_idf_sdkconfig_option("CONFIG_ORTHO_RX_DIAGNOSTICS", config["diagnostics"])
     var = cg.new_Pvariable(config[CONF_ID])
-    cg.add(var.set_diagnostics(config["diagnostics"]))
     await cg.register_component(var, config)
