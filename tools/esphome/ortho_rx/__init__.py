@@ -1,0 +1,60 @@
+"""Application-independent experimental ESP32-P4 SDIO RX configuration."""
+from pathlib import Path
+
+import esphome.codegen as cg
+from esphome.components import esp32
+import esphome.config_validation as cv
+import esphome.final_validate as fv
+from esphome.const import CONF_ID
+
+DEPENDENCIES = ["esp32_hosted"]
+ns = cg.esphome_ns.namespace("ortho_rx")
+OrthoRx = ns.class_("OrthoRx", cg.PollingComponent)
+
+AFFINITY = {"scheduler": 0, "core0": 1, "split": 2}
+MEMORY = {"existing": 0, "sram_preferred": 1}
+OPTIONS = (
+    "CONFIG_PORTALL_P4_SDIO_AFFINITY",
+    "CONFIG_PORTALL_P4_RX_SRAM",
+    "CONFIG_PORTALL_P4_RX_ENGINE",
+    "CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS",
+    "CONFIG_ESP_HOSTED_HOST_SDIO_RX_STREAMING_MODE",
+    "CONFIG_ESP_HOSTED_HOST_SDIO_RX_NONE",
+    "CONFIG_ESP_HOSTED_HOST_SDIO_RX_MAX_SIZE",
+)
+CONFIG_SCHEMA = cv.All(
+    cv.Schema({
+        cv.GenerateID(): cv.declare_id(OrthoRx),
+        cv.Optional("single_copy", default=True): cv.boolean,
+        cv.Optional("affinity", default="core0"): cv.one_of(*AFFINITY, lower=True),
+        cv.Optional("memory", default="sram_preferred"): cv.one_of(*MEMORY, lower=True),
+        cv.Optional("staging_slots", default=2): cv.int_range(min=1, max=8),
+        cv.Optional("diagnostics", default=True): cv.boolean,
+    }).extend(cv.polling_component_schema("10s")),
+    esp32.only_on_variant(supported="ESP32P4"),
+)
+
+def _final_validate(config):
+    full = fv.full_config.get()
+    if "portall_hosted_override" in full:
+        raise cv.Invalid("Use ortho_rx instead of portall_hosted_override, not both")
+    manual = full.get("esp32", {}).get("framework", {}).get("sdkconfig_options", {})
+    conflicts = [key for key in OPTIONS if key in manual]
+    if conflicts:
+        raise cv.Invalid("Remove SDK options managed by ortho_rx: " + ", ".join(conflicts))
+    return config
+
+FINAL_VALIDATE_SCHEMA = _final_validate
+
+async def to_code(config):
+    source = Path(__file__).resolve().parent
+    for filename in ("CMakeLists.txt", "idf_component.yml"):
+        esp32.add_extra_build_file(f"components/ortho_rx/{filename}", source / filename)
+    esp32.add_idf_sdkconfig_option(OPTIONS[0], AFFINITY[config["affinity"]])
+    esp32.add_idf_sdkconfig_option(OPTIONS[1], MEMORY[config["memory"]])
+    esp32.add_idf_sdkconfig_option(OPTIONS[2], config["single_copy"])
+    esp32.add_idf_sdkconfig_option(OPTIONS[3], config["staging_slots"])
+    esp32.add_idf_sdkconfig_option(OPTIONS[4], True)
+    var = cg.new_Pvariable(config[CONF_ID])
+    cg.add(var.set_diagnostics(config["diagnostics"]))
+    await cg.register_component(var, config)

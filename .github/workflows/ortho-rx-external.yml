@@ -1,0 +1,118 @@
+name: Ortho RX external component (ESP32-P4)
+on:
+  push:
+    branches: [experimental-ortho-rx-external]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  p4:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: 'n'
+            enabled: 'false'
+            affinity: scheduler
+            affinity_value: 0
+            memory: existing
+            memory_value: 0
+            slots: 2
+            diagnostics: 'false'
+          - engine: 'y'
+            enabled: 'true'
+            affinity: core0
+            affinity_value: 1
+            memory: sram_preferred
+            memory_value: 1
+            slots: 2
+            diagnostics: 'true'
+          - engine: 'y'
+            enabled: 'true'
+            affinity: split
+            affinity_value: 2
+            memory: existing
+            memory_value: 0
+            slots: 4
+            diagnostics: 'true'
+    name: P4 RX engine ${{ matrix.engine }} slots ${{ matrix.slots }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    container:
+      image: ghcr.io/esphome/esphome:dev
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile minimal P4 hosted configuration with ESP-IDF 6.1.1
+        shell: bash
+        run: |
+          esphome version
+          mkdir -p ci-p4
+          cat > ci-p4/ortho-rx.yaml <<'YAML'
+          esphome:
+            name: ortho-rx-diag-ci
+          esp32:
+            board: esp32-p4-evboard
+            cpu_frequency: 360MHz
+            flash_size: 16MB
+            framework:
+              type: esp-idf
+              version: 6.1.1
+              log_level: INFO
+              advanced:
+                enable_idf_experimental_features: true
+                compiler_optimization: PERF
+          external_components:
+            - source:
+                type: local
+                path: ../tools/esphome
+              components: [ortho_rx]
+          ortho_rx:
+            single_copy: ENABLED_TO_TEST
+            affinity: AFFINITY_TO_TEST
+            memory: MEMORY_TO_TEST
+            staging_slots: SLOTS_TO_TEST
+            diagnostics: DIAG_TO_TEST
+          logger:
+            level: DEBUG
+          psram:
+            speed: 200MHz
+            ignore_not_found: false
+          wifi:
+            ssid: "Ortho-RX-CI"
+            password: "compile-only"
+            power_save_mode: none
+            post_connect_roaming: false
+          esp32_hosted:
+            variant: ESP32C6
+            slot: 1
+            reset_pin: GPIO54
+            cmd_pin: GPIO19
+            clk_pin: GPIO18
+            d0_pin: GPIO14
+            d1_pin: GPIO15
+            d2_pin: GPIO16
+            d3_pin: GPIO17
+            use_psram: true
+          YAML
+          sed -i -e 's/ENABLED_TO_TEST/${{ matrix.enabled }}/' -e 's/AFFINITY_TO_TEST/${{ matrix.affinity }}/' -e 's/MEMORY_TO_TEST/${{ matrix.memory }}/' -e 's/DIAG_TO_TEST/${{ matrix.diagnostics }}/' -e 's/SLOTS_TO_TEST/${{ matrix.slots }}/' ci-p4/ortho-rx.yaml
+          esphome compile ci-p4/ortho-rx.yaml
+          BUILD=ci-p4/.esphome/build/ortho-rx-diag-ci
+          DRIVER=host/mcu/eh_host_mcu_transport/src/eh_host_bus_sdio.c
+          cat "$BUILD/components/ortho_rx/idf_component.yml"
+          cat "$BUILD/dependencies.lock"
+          for FILE in "$DRIVER" port/os/include/eh_host_port_task.h port/os/idf/src/eh_host_port_task.c host/mcu/eh_host_mcu_transport/Kconfig.host.sdio; do
+            cmp "$FILE" "$BUILD/managed_components/espressif__esp_hosted/$FILE"
+          done
+          grep -Fx 'CONFIG_PORTALL_P4_SDIO_AFFINITY=${{ matrix.affinity_value }}' "$BUILD/sdkconfig.ortho-rx-diag-ci"
+          grep -Fx 'CONFIG_PORTALL_P4_RX_SRAM=${{ matrix.memory_value }}' "$BUILD/sdkconfig.ortho-rx-diag-ci"
+          grep -Fx 'CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS=${{ matrix.slots }}' "$BUILD/sdkconfig.ortho-rx-diag-ci"
+          if [ '${{ matrix.engine }}' = y ]; then
+            grep -Fx 'CONFIG_PORTALL_P4_RX_ENGINE=y' "$BUILD/sdkconfig.ortho-rx-diag-ci"
+          else
+            grep -Fx '# CONFIG_PORTALL_P4_RX_ENGINE is not set' "$BUILD/sdkconfig.ortho-rx-diag-ci"
+          fi
+          grep -Fx 'CONFIG_ESP_HOSTED_HOST_SDIO_RX_STREAMING_MODE=y' "$BUILD/sdkconfig.ortho-rx-diag-ci"
+          grep -E '^CONFIG_LOG_(DEFAULT_LEVEL|MAXIMUM_LEVEL|VERSION)' "$BUILD/sdkconfig.ortho-rx-diag-ci"
+          ELF=$(find ci-p4 -name firmware.elf -print -quit)
+          test -n "$ELF"
+          python3 -c 'import sys; data=open(sys.argv[1], "rb").read(); assert all(s in data for s in (b"portall.p4", b"affinity=", b"core0=", b"core1=", b"ortho_rx profile=", b"ortho_rx stage=", b"ortho_rx engine=", b"direct_pkts=")), "Ortho RX diagnostics absent from ELF"' "$ELF"

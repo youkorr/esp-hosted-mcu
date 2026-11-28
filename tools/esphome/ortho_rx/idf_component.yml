@@ -1,0 +1,8 @@
+# Project-local override. Pin the hardware-tested driver exactly.
+overrides:
+  - espressif/esp_hosted:
+      with:
+        espressif/esp_hosted:
+          git: https://github.com/youkorr/esp-hosted-mcu.git
+          version: 4419dc1c90b501bc26710d00246c728e196d89e5
+      reason: "Use the experimental Ortho RX SDIO host driver"
