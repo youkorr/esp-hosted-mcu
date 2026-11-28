@@ -110,3 +110,23 @@ esp32:
 ```
 
 Use 0 for the original allocator, 1 to try SRAM first for aligned streaming staging slots only. With profile 1 the internal DMA free-space guard is 96 KiB, advisory only; fallback uses the original allocator, which may itself use SRAM. No new queue, slot, protocol, DMA transaction, Wi-Fi buffer, ownership or C6 change. Actual placement is logged for each successful negotiated staging grow (`ortho_rx stage=... memory=SRAM/external dma_free=... dma_min=... dma_largest=...`); heap quantities are bytes, minimum is lifetime minimum. The boot profile log alone does not establish placement. Existing read/drain/wifi reports retain activity-driven timing. Compare same clip and exact settings, including audio, record internal heap, JPEG latency and TCP throughput. If both variants allocate the same memory, the experiment is inconclusive. Stop if memory pressure or instability increases. Clean build files when changing the profile. CI checks source provenance, sdkconfig and ELF strings; no hardware performance claim. Neither the mempool nor the per-packet copies have been changed yet. Return to 0 or the previous branch to roll back.
+
+
+## Phase 2: Ortho RX engine (experimental)
+
+Branch `experimental-ortho-rx-engine` pins 4419dc1c90b501bc26710d00246c728e196d89e5. Keep the C6 official. Compare affinity 1, SRAM profile 0, slots 2, engine n vs y, then slots 4 with engine y. No bus clock change. The streaming/SW_AGGR Wi-Fi STA/AP path validates bounds and checksum, copies once into a normal heap allocation and enqueues the descriptor. The Wi-Fi remote callback owns that allocation under the existing version-dependent error contract. The staging slot is not borrowed by lwIP. Other traffic and allocation-failure fallback use the previous path. This is single-copy on the host transport, not end-to-end zero-copy. Existing staging slots are reused; the final payload still needs one allocation. The P4 ring uses an atomic count and a counting ready semaphore. No GDMA is added; small packet offload and further pool reuse require separate tests. No cache configuration is changed.
+
+```yaml
+esp32:
+  framework:
+    sdkconfig_options:
+      CONFIG_PORTALL_P4_SDIO_AFFINITY: "1"
+      CONFIG_PORTALL_P4_RX_SRAM: "0"
+      CONFIG_PORTALL_P4_RX_ENGINE: "y"
+      CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS: "2"
+portall_hosted_override:
+  update_interval: 10s
+```
+
+Native ESPHome tag `portall_hosted_override` logs the active engine, actual staging masks (bit i corresponds to slot i), interval direct packet count and bytes, fallback count, SDIO logical read rate (includes transport headers, not physical bus utilization), internal DMA free and largest block. First interval is zero; counters wrap modulo 2^32. Snapshot counters are individually atomic, not a transactional sample. Report only allocated streaming slots. The profile and mask indicate allocation placement, not guaranteed future heap reserve. Use the same clip, compare CPU/heap/audio, throughput and error logs; CI is compile-only, not a hardware benchmark.
+
