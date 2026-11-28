@@ -48,6 +48,7 @@
 #if defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_IDF_TARGET_ESP32P4
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_memory_utils.h"
 #endif
 
 #include "eh_host_port_err.h"
@@ -1409,6 +1410,25 @@ out_ok:
 	return ESP_OK;
 }
 
+/* Ortho-inspired placement experiment: change only the streaming staging
+ * slots. Keep the original allocator and matching free path as fallback.
+ * Do not consume the whole internal DMA heap for RX staging. The free-space
+ * check is advisory: other allocations may race it. */
+static uint8_t *portall_rx_stage_alloc(uint32_t len)
+{
+#if defined(CONFIG_PORTALL_P4_RX_SRAM) && CONFIG_PORTALL_P4_RX_SRAM == 1
+    const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
+    const size_t reserve = 96u * 1024u;
+    size_t free_bytes = heap_caps_get_free_size(caps);
+    if (free_bytes >= reserve && len <= free_bytes - reserve) {
+        uint8_t *p = heap_caps_aligned_alloc(HOSTED_MEM_ALIGNMENT, len, caps);
+        if (p)
+            return p;
+    }
+#endif
+    return (uint8_t *)eh_host_port_dma_alloc_aligned(len, HOSTED_MEM_ALIGNMENT);
+}
+
 static uint8_t * sdio_rx_get_buffer(uint32_t len)
 {
 #if EH_HOST_PORT_SDIO_RX_BLOCK_ONLY_XFER
@@ -1432,7 +1452,7 @@ static uint8_t * sdio_rx_get_buffer(uint32_t len)
 			*buf = NULL;
 			double_buf.buffer[index].buf_size = 0;
 		}
-		*buf = (uint8_t *)eh_host_port_dma_alloc_aligned(len, HOSTED_MEM_ALIGNMENT);
+		*buf = portall_rx_stage_alloc(len);
 		if (!*buf) {
 			ESP_LOGW(TAG, "dma_alloc(%lu) failed; dropping read",
 			         (unsigned long)len);
@@ -2080,7 +2100,7 @@ static int sdio_grow_rx_slot(buf_info_t *slot, uint32_t new_size)
 		return 0;
 	}
 
-	uint8_t *buf = (uint8_t *)eh_host_port_dma_alloc_aligned(new_size, HOSTED_MEM_ALIGNMENT);
+	uint8_t *buf = portall_rx_stage_alloc(new_size);
 	if (!buf) {
 		ESP_LOGE(TAG, "SDIO RX staging alloc failed (%lu bytes)",
 		         (unsigned long)new_size);
@@ -2090,6 +2110,15 @@ static int sdio_grow_rx_slot(buf_info_t *slot, uint32_t new_size)
 		eh_host_port_dma_free(slot->buf);
 	slot->buf = buf;
 	slot->buf_size = new_size;
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_IDF_TARGET_ESP32P4
+    const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
+    ESP_LOGI("portall.p4", "ortho_rx stage=%u B=%" PRIu32 " memory=%s dma_free=%u dma_min=%u dma_largest=%u",
+             (unsigned)(slot - double_buf.buffer), new_size,
+             esp_ptr_internal(buf) ? "SRAM" : "external",
+             (unsigned)heap_caps_get_free_size(caps),
+             (unsigned)heap_caps_get_minimum_free_size(caps),
+             (unsigned)heap_caps_get_largest_free_block(caps));
+#endif
 	return 0;
 }
 #endif
@@ -2253,6 +2282,10 @@ static void *bus_init_internal(void)
 
 	sdio_write_thread = eh_sdio_thread_create("sdio_write", TX_TASK_PRIO, TX_TASK_STACK_SIZE, sdio_write_task, NULL, true);
 
+#if defined(CONFIG_PORTALL_P4_RX_SRAM)
+    ESP_LOGI("portall.p4", "ortho_rx profile=%d (0=existing, 1=SRAM preferred with fallback)",
+             CONFIG_PORTALL_P4_RX_SRAM);
+#endif
     ESP_LOGI("portall.p4", "affinity=%d (0=free, 1=all SDIO core0, 2=bus core0/drain+wifi core1)",
              CONFIG_PORTALL_P4_SDIO_AFFINITY);
 	ESP_LOGD(TAG, "sdio bus init done");

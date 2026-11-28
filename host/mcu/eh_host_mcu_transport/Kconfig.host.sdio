@@ -15,6 +15,19 @@ if ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO
 		  2: read/write on core 0, drain/Wi-Fi handoff on core 1.
 		  Keep priorities, buffers, bus frequency, and protocol unchanged.
 
+	config PORTALL_P4_RX_SRAM
+		int "Experimental Portall P4 streaming RX staging placement"
+		depends on IDF_TARGET_ESP32P4 && ESP_HOSTED_HOST_SDIO_RX_STREAMING_MODE
+		range 0 1
+		default 0
+		help
+		  0: keep the existing aligned DMA allocator (PSRAM preference as configured).
+		  1: prefer internal DMA RAM for streaming staging slots only, with
+		     a conservative 96 KiB internal DMA free-space guard and fallback
+		     to the existing allocator. Does not change the slot size/count,
+		     packet allocations, clocks, wire protocol or Wi-Fi handoff.
+		     The free-space guard is advisory, not a reservation.
+
 	# ── Slot selection ──────────────────────────────────────────────────
 
 	choice ESP_HOSTED_SDIO_SLOT_CHOICE
