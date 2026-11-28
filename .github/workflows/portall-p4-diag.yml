@@ -28,6 +28,7 @@ jobs:
             framework:
               type: esp-idf
               version: 6.1.1
+              log_level: INFO
               advanced:
                 enable_idf_experimental_features: true
                 compiler_optimization: PERF
@@ -59,6 +60,10 @@ jobs:
           YAML
           sed -i "s/COMMIT_TO_TEST/$GITHUB_SHA/" ci-p4/portall-p4.yaml
           esphome compile ci-p4/portall-p4.yaml
+          BUILD=ci-p4/.esphome/build/portall-p4-diag-ci
+          DRIVER=host/mcu/eh_host_mcu_transport/src/eh_host_bus_sdio.c
+          cmp "$DRIVER" "$BUILD/managed_components/espressif__esp_hosted/$DRIVER"
+          grep -E '^CONFIG_LOG_(DEFAULT_LEVEL|MAXIMUM_LEVEL|VERSION)' "$BUILD/sdkconfig.portall-p4-diag-ci"
           ELF=$(find ci-p4 -name firmware.elf -print -quit)
           test -n "$ELF"
           python3 -c 'import sys; assert b"portall.p4" in open(sys.argv[1], "rb").read(), "P4 diagnostic tag absent from ELF"' "$ELF"
