@@ -4,6 +4,17 @@
 if ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO
 	menu "SDIO Configuration"
 
+	config PORTALL_P4_SDIO_AFFINITY
+		int "Experimental Portall P4 SDIO worker affinity"
+		depends on IDF_TARGET_ESP32P4 && !FREERTOS_UNICORE
+		range 0 2
+		default 0
+		help
+		  0: unpinned workers, unchanged scheduler behavior.
+		  1: all four SDIO workers on core 0.
+		  2: read/write on core 0, drain/Wi-Fi handoff on core 1.
+		  Keep priorities, buffers, bus frequency, and protocol unchanged.
+
 	# ── Slot selection ──────────────────────────────────────────────────
 
 	choice ESP_HOSTED_SDIO_SLOT_CHOICE

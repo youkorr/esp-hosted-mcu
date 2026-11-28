@@ -26,6 +26,10 @@ typedef void (*eh_host_port_task_fn_t)(void *arg);
 /* Fire-and-forget: task self-reaps on exit and is never joined/destroyed.
  * `out` may be NULL; use for one-shot workers. */
 #define EH_HOST_PORT_TASK_DETACHED  (1u << 0)
+/* Optional explicit IDF core affinity; zero retains scheduler freedom.
+ * Mutually exclusive; only requested by the P4 SDIO experiment. */
+#define EH_HOST_PORT_TASK_CORE0     (1u << 1)
+#define EH_HOST_PORT_TASK_CORE1     (1u << 2)
 
 typedef struct {
     eh_host_port_task_fn_t fn;          /* REQUIRED */

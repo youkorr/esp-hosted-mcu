@@ -45,6 +45,10 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include <inttypes.h>
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_IDF_TARGET_ESP32P4
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#endif
 
 #include "eh_host_port_err.h"
 #include "eh_host_port_dma.h"
@@ -71,12 +75,29 @@ static volatile uint8_t s_running;
 static esp_netif_t *s_netif_sta = NULL;
 #endif
 
+/* Explicit profiles are confined to the P4 SDIO workers. */
+#ifndef CONFIG_PORTALL_P4_SDIO_AFFINITY
+#define CONFIG_PORTALL_P4_SDIO_AFFINITY 0
+#endif
+static uint32_t portall_sdio_affinity(bool bus_worker)
+{
+#if CONFIG_PORTALL_P4_SDIO_AFFINITY == 1
+    (void)bus_worker;
+    return EH_HOST_PORT_TASK_CORE0;
+#elif CONFIG_PORTALL_P4_SDIO_AFFINITY == 2
+    return bus_worker ? EH_HOST_PORT_TASK_CORE0 : EH_HOST_PORT_TASK_CORE1;
+#else
+    (void)bus_worker;
+    return 0;
+#endif
+}
+
 static void *eh_sdio_thread_create(const char *name, int prio, size_t stack,
-                                   eh_host_port_task_fn_t fn, void *arg)
+                                   eh_host_port_task_fn_t fn, void *arg, bool bus_worker)
 {
     eh_host_port_task_create_cfg_t cfg = {
         .fn = fn, .arg = arg, .stack_bytes = stack,
-        .priority = prio, .name = name,
+        .priority = prio, .name = name, .flags = portall_sdio_affinity(bus_worker),
     };
     eh_host_port_task_t *t = NULL;
     if (eh_host_port_task_create(&cfg, &t) != EH_HOST_PORT_OK) return NULL;
@@ -137,6 +158,15 @@ static const char TAG[] = "eh_sdio";
  * transport worker: no extra locks, tasks, allocations or per-packet logs.
  * Reports are activity-driven, not synchronized across workers. */
 #define PORTALL_P4_DIAG_INTERVAL_US 10000000LL
+/* Samples at stage entry, not CPU utilization or residency time. */
+static inline void portall_p4_sample_core(uint32_t samples[2])
+{
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_IDF_TARGET_ESP32P4
+    samples[xPortGetCoreID() == 1]++;
+#else
+    samples[0]++;
+#endif
+}
 static inline void portall_p4_time(uint64_t *total, uint32_t *peak, int64_t start)
 {
     uint32_t us = (uint32_t)(esp_timer_get_time() - start);
@@ -1515,7 +1545,7 @@ static void sdio_data_to_rx_buf_task(void *pvParameters)
 	uint32_t len;
     int64_t since = esp_timer_get_time(), elapsed;
     uint64_t bytes = 0, drain_us = 0;
-    uint32_t batches = 0, drain_max = 0, failures = 0;
+    uint32_t batches = 0, drain_max = 0, failures = 0, cores[2] = {0};
 
 	ESP_LOGI(TAG, "sdio_data_to_rx_buf_task started");
 
@@ -1542,6 +1572,7 @@ static void sdio_data_to_rx_buf_task(void *pvParameters)
         portall_p4_time(&drain_us, &drain_max, start);
         batches++;
         bytes += len;
+        portall_p4_sample_core(cores);
 
 #if EH_HOST_PORT_SDIO_HOST_RX_MODE != EH_HOST_PORT_SDIO_HOST_STREAMING_MODE
 		/* Packet mode: ownership transferred — clear stale slot for teardown. */
@@ -1556,8 +1587,10 @@ static void sdio_data_to_rx_buf_task(void *pvParameters)
 			eh_host_port_sem_post(sem_double_buf_free);
         if (portall_p4_due(&since, &elapsed)) {
             ESP_LOGI("portall.p4", "drain ms=%" PRIi64 " n=%" PRIu32
-                " B=%" PRIu64 " us=%" PRIu64 " max_us=%" PRIu32 " fail=%" PRIu32,
-                elapsed / 1000, batches, bytes, drain_us, drain_max, failures);
+                " B=%" PRIu64 " us=%" PRIu64 " max_us=%" PRIu32 " fail=%" PRIu32
+                " core0=%" PRIu32 " core1=%" PRIu32,
+                elapsed / 1000, batches, bytes, drain_us, drain_max, failures, cores[0], cores[1]);
+            cores[0] = cores[1] = 0;
             bytes = drain_us = 0;
             batches = drain_max = failures = 0;
         }
@@ -1615,7 +1648,7 @@ static void sdio_read_task(void *pvParameters)
 	uint32_t interrupts;
     int64_t since = esp_timer_get_time(), elapsed;
     uint64_t bytes = 0, read_us = 0, slot_us = 0;
-    uint32_t reads = 0, read_max = 0, slot_max = 0, slot_wait = 0, drops = 0, errors = 0;
+    uint32_t reads = 0, read_max = 0, slot_max = 0, slot_wait = 0, drops = 0, errors = 0, cores[2] = {0};
 
 #if DO_COMBINED_REG_READ
 	uint32_t *intr_index = NULL;
@@ -1826,6 +1859,7 @@ static void sdio_read_task(void *pvParameters)
 
         reads++;
         bytes += len_from_slave;
+        portall_p4_sample_core(cores);
 		sdio_rx_byte_count += len_from_slave;
 		sdio_rx_byte_count = sdio_rx_byte_count % ESP_RX_BYTE_MAX;
 
@@ -1874,9 +1908,10 @@ static void sdio_read_task(void *pvParameters)
             ESP_LOGI("portall.p4", "read ms=%" PRIi64 " slots=%d n=%" PRIu32
                 " B=%" PRIu64 " us=%" PRIu64 " max_us=%" PRIu32
                 " slot_wait=%" PRIu32 " slot_us=%" PRIu64 " slot_max_us=%" PRIu32
-                " drops=%" PRIu32 " read_err=%" PRIu32,
+                " drops=%" PRIu32 " read_err=%" PRIu32 " core0=%" PRIu32 " core1=%" PRIu32,
                 elapsed / 1000, EH_HOST_PORT_SDIO_RX_STAGING_SLOTS, reads, bytes,
-                read_us, read_max, slot_wait, slot_us, slot_max, drops, errors);
+                read_us, read_max, slot_wait, slot_us, slot_max, drops, errors, cores[0], cores[1]);
+            cores[0] = cores[1] = 0;
             bytes = read_us = slot_us = 0;
             reads = read_max = slot_max = slot_wait = drops = errors = 0;
         }
@@ -1894,7 +1929,7 @@ static void sdio_process_rx_task(void *pvParameters)
     int64_t since = esp_timer_get_time(), elapsed;
     uint64_t bytes = 0, alloc_us = 0, copy_us = 0, deliver_us = 0;
     uint32_t packets = 0, alloc_max = 0, copy_max = 0, deliver_max = 0;
-    uint32_t fallback = 0, alloc_fail = 0, deliver_err = 0;
+    uint32_t fallback = 0, alloc_fail = 0, deliver_err = 0, cores[2] = {0};
 
 	while (s_running) {
 		eh_host_port_task_delay_ms((100));
@@ -1936,6 +1971,7 @@ static void sdio_process_rx_task(void *pvParameters)
                     int64_t start = esp_timer_get_time();
                     packets++;
                     bytes += buf_handle->payload_len;
+                    portall_p4_sample_core(cores);
 #if defined(CONFIG_SPIRAM) && CONFIG_SPIRAM
 					copy_payload = heap_caps_malloc(buf_handle->payload_len,
 							MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -2014,9 +2050,11 @@ static void sdio_process_rx_task(void *pvParameters)
             ESP_LOGI("portall.p4", "wifi ms=%" PRIi64 " n=%" PRIu32 " B=%" PRIu64
                 " alloc_us=%" PRIu64 " alloc_max_us=%" PRIu32 " fallback=%" PRIu32
                 " alloc_fail=%" PRIu32 " copy_us=%" PRIu64 " copy_max_us=%" PRIu32
-                " deliver_us=%" PRIu64 " deliver_max_us=%" PRIu32 " deliver_err=%" PRIu32,
+                " deliver_us=%" PRIu64 " deliver_max_us=%" PRIu32 " deliver_err=%" PRIu32
+                " core0=%" PRIu32 " core1=%" PRIu32,
                 elapsed / 1000, packets, bytes, alloc_us, alloc_max, fallback, alloc_fail,
-                copy_us, copy_max, deliver_us, deliver_max, deliver_err);
+                copy_us, copy_max, deliver_us, deliver_max, deliver_err, cores[0], cores[1]);
+            cores[0] = cores[1] = 0;
             bytes = alloc_us = copy_us = deliver_us = 0;
             packets = alloc_max = copy_max = deliver_max = fallback = alloc_fail = deliver_err = 0;
         }
@@ -2207,14 +2245,16 @@ static void *bus_init_internal(void)
 	assert(sem_double_buf_free);
 	eh_host_port_sem_try_wait(sem_double_buf_free);
 
-	sdio_rx_buf_thread = eh_sdio_thread_create("sdio_rx_buf", RX_BUF_TASK_PRIO, RX_BUF_TASK_STACK_SIZE, sdio_data_to_rx_buf_task, NULL);
+	sdio_rx_buf_thread = eh_sdio_thread_create("sdio_rx_buf", RX_BUF_TASK_PRIO, RX_BUF_TASK_STACK_SIZE, sdio_data_to_rx_buf_task, NULL, false);
 
-	sdio_read_thread = eh_sdio_thread_create("sdio_read", RX_TASK_PRIO, RX_TASK_STACK_SIZE, sdio_read_task, NULL);
+	sdio_read_thread = eh_sdio_thread_create("sdio_read", RX_TASK_PRIO, RX_TASK_STACK_SIZE, sdio_read_task, NULL, true);
 
-	sdio_process_rx_thread = eh_sdio_thread_create("sdio_process_rx", PROCESS_RX_TASK_PRIO, PROCESS_RX_TASK_STACK_SIZE, sdio_process_rx_task, NULL);
+	sdio_process_rx_thread = eh_sdio_thread_create("sdio_process_rx", PROCESS_RX_TASK_PRIO, PROCESS_RX_TASK_STACK_SIZE, sdio_process_rx_task, NULL, false);
 
-	sdio_write_thread = eh_sdio_thread_create("sdio_write", TX_TASK_PRIO, TX_TASK_STACK_SIZE, sdio_write_task, NULL);
+	sdio_write_thread = eh_sdio_thread_create("sdio_write", TX_TASK_PRIO, TX_TASK_STACK_SIZE, sdio_write_task, NULL, true);
 
+    ESP_LOGI("portall.p4", "affinity=%d (0=free, 1=all SDIO core0, 2=bus core0/drain+wifi core1)",
+             CONFIG_PORTALL_P4_SDIO_AFFINITY);
 	ESP_LOGD(TAG, "sdio bus init done");
 	return sdio_handle;
 }
