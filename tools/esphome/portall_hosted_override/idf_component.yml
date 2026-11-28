@@ -1,0 +1,9 @@
+# A project-local manifest, not a downloaded dependency manifest.
+# Keep the driver revision pinned; update it when changing driver code.
+overrides:
+  - espressif/esp_hosted:
+      with:
+        espressif/esp_hosted:
+          git: https://github.com/youkorr/esp-hosted-mcu.git
+          version: e0538c9c89609ef5f805b135d86780b16bf697f7
+      reason: "Use the Portall instrumented SDIO driver for all hosted dependencies"

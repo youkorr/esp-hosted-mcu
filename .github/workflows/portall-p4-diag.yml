@@ -32,10 +32,12 @@ jobs:
               advanced:
                 enable_idf_experimental_features: true
                 compiler_optimization: PERF
-              components:
-                - name: espressif/esp_hosted
-                  source: https://github.com/youkorr/esp-hosted-mcu.git
-                  ref: COMMIT_TO_TEST
+          external_components:
+            - source:
+                type: local
+                path: ../tools/esphome
+              components: [portall_hosted_override]
+          portall_hosted_override:
           logger:
             level: DEBUG
           psram:
@@ -58,10 +60,11 @@ jobs:
             d3_pin: GPIO17
             use_psram: true
           YAML
-          sed -i "s/COMMIT_TO_TEST/$GITHUB_SHA/" ci-p4/portall-p4.yaml
           esphome compile ci-p4/portall-p4.yaml
           BUILD=ci-p4/.esphome/build/portall-p4-diag-ci
           DRIVER=host/mcu/eh_host_mcu_transport/src/eh_host_bus_sdio.c
+          cat "$BUILD/components/portall_hosted_override/idf_component.yml"
+          cat "$BUILD/dependencies.lock"
           cmp "$DRIVER" "$BUILD/managed_components/espressif__esp_hosted/$DRIVER"
           grep -E '^CONFIG_LOG_(DEFAULT_LEVEL|MAXIMUM_LEVEL|VERSION)' "$BUILD/sdkconfig.portall-p4-diag-ci"
           ELF=$(find ci-p4 -name firmware.elf -print -quit)
