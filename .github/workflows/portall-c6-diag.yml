@@ -15,6 +15,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           path: esp_hosted
+          submodules: recursive
       - uses: actions/checkout@v7.0.1
         with:
           repository: esphome/esp-hosted-firmware
@@ -24,6 +25,8 @@ jobs:
         shell: bash
         run: |
           . "$IDF_PATH/export.sh"
+          git -C esp_hosted submodule status --recursive
+          test -f esp_hosted/common/serializers/third_party/msg_codec/protobuf-c/protobuf-c/protobuf-c.c
           # Keep the instrumented checkout as a normal local IDF component.
           # The example manifest's namespaced override otherwise requests
           # espressif__esp_hosted while CMake sees a differently named component.
