@@ -1,0 +1,64 @@
+name: Portall P4 SDIO diagnostics
+on:
+  push:
+    branches: [experimental-p4-sdio-diag]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  p4:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    container:
+      image: ghcr.io/esphome/esphome:dev
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile minimal P4 hosted configuration with ESP-IDF 6.1.1
+        shell: bash
+        run: |
+          esphome version
+          mkdir -p ci-p4
+          cat > ci-p4/portall-p4.yaml <<'YAML'
+          esphome:
+            name: portall-p4-diag-ci
+          esp32:
+            board: esp32-p4-evboard
+            cpu_frequency: 360MHz
+            flash_size: 16MB
+            framework:
+              type: esp-idf
+              version: 6.1.1
+              advanced:
+                enable_idf_experimental_features: true
+                compiler_optimization: PERF
+              components:
+                - name: espressif/esp_hosted
+                  source: https://github.com/youkorr/esp-hosted-mcu.git
+                  ref: COMMIT_TO_TEST
+          logger:
+            level: DEBUG
+          psram:
+            speed: 200MHz
+            ignore_not_found: false
+          wifi:
+            ssid: "Portall-CI"
+            password: "compile-only"
+            power_save_mode: none
+            post_connect_roaming: false
+          esp32_hosted:
+            variant: ESP32C6
+            slot: 1
+            reset_pin: GPIO54
+            cmd_pin: GPIO19
+            clk_pin: GPIO18
+            d0_pin: GPIO14
+            d1_pin: GPIO15
+            d2_pin: GPIO16
+            d3_pin: GPIO17
+            use_psram: true
+          YAML
+          sed -i "s/COMMIT_TO_TEST/$GITHUB_SHA/" ci-p4/portall-p4.yaml
+          esphome compile ci-p4/portall-p4.yaml
+          ELF=$(find ci-p4 -name firmware.elf -print -quit)
+          test -n "$ELF"
+          python3 -c 'import sys; assert b"portall.p4" in open(sys.argv[1], "rb").read(), "P4 diagnostic tag absent from ELF"' "$ELF"
