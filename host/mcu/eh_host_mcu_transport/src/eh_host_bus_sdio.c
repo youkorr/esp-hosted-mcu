@@ -156,6 +156,41 @@ struct esp_priv_event {
 
 static const char TAG[] = "eh_sdio";
 
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_IDF_TARGET_ESP32P4
+/* Monotonic, wrapping telemetry; read by the optional ESPHome component.
+ * Individual counters are atomic; snapshots are not a transaction. */
+static _Atomic uint32_t ortho_rx_direct, ortho_rx_fallback, ortho_rx_bytes;
+static _Atomic uint32_t ortho_rx_wire_bytes, ortho_rx_ready, ortho_rx_sram;
+void portall_ortho_rx_snapshot(uint32_t out[8])
+{
+#if defined(CONFIG_PORTALL_P4_RX_ENGINE) && CONFIG_PORTALL_P4_RX_ENGINE
+    out[0] = 1;
+#else
+    out[0] = 0;
+#endif
+    out[1] = atomic_load(&ortho_rx_direct);
+    out[2] = atomic_load(&ortho_rx_fallback);
+    out[3] = atomic_load(&ortho_rx_bytes);
+    out[4] = atomic_load(&ortho_rx_wire_bytes);
+    out[5] = atomic_load(&ortho_rx_ready);
+    out[6] = atomic_load(&ortho_rx_sram);
+#if defined(CONFIG_PORTALL_P4_RX_SRAM)
+    out[7] = CONFIG_PORTALL_P4_RX_SRAM;
+#else
+    out[7] = 0;
+#endif
+}
+static void portall_rx_note_slot(unsigned index, const void *buf)
+{
+    const uint32_t bit = 1u << index;
+    if (esp_ptr_internal(buf))
+        atomic_fetch_or(&ortho_rx_sram, bit);
+    else
+        atomic_fetch_and(&ortho_rx_sram, ~bit);
+    atomic_fetch_or(&ortho_rx_ready, bit);
+}
+#endif
+
 /* Experimental Portall RX timing. Each counter is owned by exactly one
  * transport worker: no extra locks, tasks, allocations or per-packet logs.
  * Reports are activity-driven, not synchronized across workers. */
@@ -1328,7 +1363,7 @@ static esp_err_t sdio_push_pkt_to_queue(uint8_t *rxbuff, uint16_t len, uint16_t 
 /* A normal heap allocation, not a borrowed staging slot or mempool block.
  * Wi-Fi remote/guard may retain it and ultimately calls free(owner). */
 static void portall_rx_payload_free(void *p) { free(p); }
-static _Atomic uint32_t ortho_rx_direct, ortho_rx_fallback, ortho_rx_bytes;
+
 static bool portall_rx_direct_enqueue(uint8_t *frame, uint16_t len, uint16_t offset)
 {
     struct esp_payload_header *h = (struct esp_payload_header *)frame;
@@ -1431,23 +1466,23 @@ static esp_err_t sdio_push_aggr_to_queue(uint8_t *buf, uint32_t buf_len)
 		if (direct) {
 			subframes++;
 		} else {
-		uint8_t *pkt_rxbuff = sdio_buffer_alloc(MEMSET_REQUIRED);
-		if (!pkt_rxbuff) {
-			if (!mempool_oom_logged) {
-				ESP_LOGD(TAG, "mempool OOM start (RX)");
-				mempool_oom_logged = true;
+			uint8_t *pkt_rxbuff = sdio_buffer_alloc(MEMSET_REQUIRED);
+			if (!pkt_rxbuff) {
+				if (!mempool_oom_logged) {
+					ESP_LOGD(TAG, "mempool OOM start (RX)");
+					mempool_oom_logged = true;
+				}
+				/* skip this sub-frame, keep walking */
+			} else {
+				if (mempool_oom_logged) {
+					ESP_LOGD(TAG, "mempool OOM end");
+					mempool_oom_logged = false;
+				}
+				memcpy(pkt_rxbuff, buf, packet_size);
+				if (sdio_push_pkt_to_queue(pkt_rxbuff, len, offset))
+					ESP_LOGI(TAG, "aggr rx: failed to queue sub-frame");
+				subframes++;
 			}
-			/* skip this sub-frame, keep walking */
-		} else {
-			if (mempool_oom_logged) {
-				ESP_LOGD(TAG, "mempool OOM end");
-				mempool_oom_logged = false;
-			}
-			memcpy(pkt_rxbuff, buf, packet_size);
-			if (sdio_push_pkt_to_queue(pkt_rxbuff, len, offset))
-				ESP_LOGI(TAG, "aggr rx: failed to queue sub-frame");
-			subframes++;
-		}
 		}
 		uint32_t aligned = (packet_size + 3u) & ~3u;
 		if (aligned >= buf_len)
@@ -1513,6 +1548,9 @@ static uint8_t * sdio_rx_get_buffer(uint32_t len)
 			return NULL;
 		}
 		double_buf.buffer[index].buf_size = len;
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_IDF_TARGET_ESP32P4
+        portall_rx_note_slot((unsigned)index, *buf);
+#endif
 		ESP_LOGD(TAG, "buf %d size: %ld", index, double_buf.buffer[index].buf_size);
 	}
 	return *buf;
@@ -1673,10 +1711,10 @@ static void sdio_data_to_rx_buf_task(void *pvParameters)
 			eh_host_port_sem_post(sem_double_buf_free);
         if (portall_p4_due(&since, &elapsed)) {
 #if defined(CONFIG_PORTALL_P4_RX_ENGINE) && CONFIG_PORTALL_P4_RX_ENGINE
-            ESP_LOGI("portall.p4", "ortho_rx direct=%" PRIu32 " B=%" PRIu32 " fallback=%" PRIu32,
-                     atomic_exchange(&ortho_rx_direct, 0),
-                     atomic_exchange(&ortho_rx_bytes, 0),
-                     atomic_exchange(&ortho_rx_fallback, 0));
+            ESP_LOGI("portall.p4", "ortho_rx lifetime_direct=%" PRIu32 " B=%" PRIu32 " fallback=%" PRIu32,
+                     atomic_load(&ortho_rx_direct),
+                     atomic_load(&ortho_rx_bytes),
+                     atomic_load(&ortho_rx_fallback));
 #endif
             ESP_LOGI("portall.p4", "drain ms=%" PRIi64 " n=%" PRIu32
                 " B=%" PRIu64 " us=%" PRIu64 " max_us=%" PRIu32 " fail=%" PRIu32
@@ -1951,6 +1989,9 @@ static void sdio_read_task(void *pvParameters)
 
         reads++;
         bytes += len_from_slave;
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_IDF_TARGET_ESP32P4
+        atomic_fetch_add(&ortho_rx_wire_bytes, len_from_slave);
+#endif
         portall_p4_sample_core(cores);
 		sdio_rx_byte_count += len_from_slave;
 		sdio_rx_byte_count = sdio_rx_byte_count % ESP_RX_BYTE_MAX;
@@ -2194,6 +2235,7 @@ static int sdio_grow_rx_slot(buf_info_t *slot, uint32_t new_size)
 	slot->buf = buf;
 	slot->buf_size = new_size;
 #if defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_IDF_TARGET_ESP32P4
+    portall_rx_note_slot((unsigned)(slot - double_buf.buffer), buf);
     const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
     ESP_LOGI("portall.p4", "ortho_rx stage=%u B=%" PRIu32 " memory=%s dma_free=%u dma_min=%u dma_largest=%u",
              (unsigned)(slot - double_buf.buffer), new_size,
@@ -2340,7 +2382,11 @@ static void *bus_init_internal(void)
 
 	check_if_max_freq_used();
 
-	memset(&double_buf, 0, sizeof(double_buf_t));
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_IDF_TARGET_ESP32P4
+    atomic_store(&ortho_rx_ready, 0);
+    atomic_store(&ortho_rx_sram, 0);
+#endif
+	memset(&double_buf.buffer, 0, sizeof(double_buf.buffer));
 	sdio_rx_ring_reset();
 #if EH_HOST_PORT_SDIO_HOST_RX_MODE == EH_HOST_PORT_SDIO_HOST_STREAMING_MODE
 	sdio_rx_staging_target_size = 0;
