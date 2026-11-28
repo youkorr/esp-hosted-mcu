@@ -49,6 +49,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_memory_utils.h"
+#include <stdatomic.h>
 #endif
 
 #include "eh_host_port_err.h"
@@ -313,7 +314,11 @@ typedef struct {
 	buf_info_t buffer[EH_HOST_PORT_SDIO_RX_STAGING_SLOTS];
 	int head;               /* producer: next slot to fill */
 	int tail;               /* consumer: next slot to drain */
-	int count;              /* slots filled and awaiting drain */
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_IDF_TARGET_ESP32P4
+	_Atomic int count;      /* release/acquire via seq_cst; shared by both workers */
+#else
+	int count;
+#endif
 } double_buf_t;
 
 static double_buf_t double_buf;
@@ -321,7 +326,8 @@ static double_buf_t double_buf;
 /* Reset ring cursors to empty (buffers themselves are freed separately). */
 static inline void sdio_rx_ring_reset(void)
 {
-	double_buf.head = double_buf.tail = double_buf.count = 0;
+	double_buf.head = double_buf.tail = 0;
+	double_buf.count = 0;
 }
 
 #if EH_HOST_PORT_SDIO_HOST_RX_MODE == EH_HOST_PORT_SDIO_HOST_STREAMING_MODE
@@ -1215,19 +1221,21 @@ static void sdio_write_task(void *pvParameters)
 	}
 }
 
-static int is_valid_sdio_rx_packet(uint8_t *rxbuff_a, uint16_t *len_a, uint16_t *offset_a)
+static int is_valid_sdio_rx_packet(uint8_t *rxbuff_a, uint32_t available, uint16_t *len_a, uint16_t *offset_a)
 {
 	struct esp_payload_header * h = (struct esp_payload_header *)rxbuff_a;
 	uint16_t len = 0, offset = 0;
 	uint16_t rx_checksum = 0, checksum = 0;
 	uint8_t is_wakeup_pkt = 0;
 
-	UPDATE_HEADER_RX_PKT_NO(h);
-	if (!h || !len_a || !offset_a)
+	if (!h || available < sizeof(*h) || !len_a || !offset_a)
 		return 0;
+	UPDATE_HEADER_RX_PKT_NO(h);
 
 	len = le16toh(h->len);
 	offset = le16toh(h->offset);
+	if (offset > available || len > available - offset)
+		return 0;
 	is_wakeup_pkt = h->flags & FLAG_WAKEUP_PKT;
 
 	if (is_wakeup_pkt && len<1500) {
@@ -1272,22 +1280,21 @@ static int is_valid_sdio_rx_packet(uint8_t *rxbuff_a, uint16_t *len_a, uint16_t 
 	return 1;
 }
 
-static esp_err_t sdio_push_pkt_to_queue(uint8_t * rxbuff, uint16_t len, uint16_t offset)
+/* Queue owns the allocation until the consumer takes it, or teardown frees it. */
+static esp_err_t sdio_push_rx_to_queue(const struct esp_payload_header *h,
+        uint8_t *payload, uint16_t len, void *owner, void (*release)(void *))
 {
 	uint8_t pkt_prio = PRIO_Q_OTHERS;
-	struct esp_payload_header *h= NULL;
 	interface_buffer_handle_t buf_handle;
-
-	h = (struct esp_payload_header *)rxbuff;
 
 	memset(&buf_handle, 0, sizeof(interface_buffer_handle_t));
 
-	buf_handle.priv_buffer_handle = rxbuff;
-	buf_handle.free_buf_handle    = sdio_buffer_free;
+	buf_handle.priv_buffer_handle = owner;
+	buf_handle.free_buf_handle    = release;
 	buf_handle.payload_len        = len;
 	buf_handle.if_type            = h->if_type;
 	buf_handle.if_num             = h->if_num;
-	buf_handle.payload            = rxbuff + offset;
+	buf_handle.payload            = payload;
 	buf_handle.seq_num            = le16toh(h->seq_num);
 	buf_handle.flags              = h->flags;
 	buf_handle.pkt_type           = h->priv_pkt_type;
@@ -1299,15 +1306,54 @@ static esp_err_t sdio_push_pkt_to_queue(uint8_t * rxbuff, uint16_t len, uint16_t
 
 	if( (!from_slave_queue[pkt_prio]) || (!sem_from_slave_queue)) {
 		ESP_LOGI(TAG, "uninitialised from_slave_queue or sem_from_slave_queue");
-		sdio_buffer_free(rxbuff);
+		release(owner);
 		return ESP_FAIL;
 	}
 
-	eh_host_port_queue_send(from_slave_queue[pkt_prio], &buf_handle, EH_HOST_PORT_WAIT_FOREVER);
+	if (eh_host_port_queue_send(from_slave_queue[pkt_prio], &buf_handle, EH_HOST_PORT_WAIT_FOREVER)) {
+		release(owner);
+		return ESP_FAIL;
+	}
 	eh_host_port_sem_post(sem_from_slave_queue);
 	return ESP_OK;
-
 }
+
+static esp_err_t sdio_push_pkt_to_queue(uint8_t *rxbuff, uint16_t len, uint16_t offset)
+{
+    return sdio_push_rx_to_queue((struct esp_payload_header *)rxbuff,
+            rxbuff + offset, len, rxbuff, sdio_buffer_free);
+}
+
+#if defined(CONFIG_PORTALL_P4_RX_ENGINE) && CONFIG_PORTALL_P4_RX_ENGINE
+/* A normal heap allocation, not a borrowed staging slot or mempool block.
+ * Wi-Fi remote/guard may retain it and ultimately calls free(owner). */
+static void portall_rx_payload_free(void *p) { free(p); }
+static _Atomic uint32_t ortho_rx_direct, ortho_rx_fallback, ortho_rx_bytes;
+static bool portall_rx_direct_enqueue(uint8_t *frame, uint16_t len, uint16_t offset)
+{
+    struct esp_payload_header *h = (struct esp_payload_header *)frame;
+    if (h->if_type != ESP_STA_IF && h->if_type != ESP_AP_IF)
+        return false;
+    uint8_t *p = NULL;
+#if defined(CONFIG_SPIRAM) && CONFIG_SPIRAM
+    p = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
+    if (!p) p = malloc(len);
+    if (!p) {
+        atomic_fetch_add(&ortho_rx_fallback, 1);
+        return false; /* try original allocation/copy path */
+    }
+    memcpy(p, frame + offset, len);
+    if (sdio_push_rx_to_queue(h, p, len, p, portall_rx_payload_free) == ESP_OK) {
+        atomic_fetch_add(&ortho_rx_direct, 1);
+        atomic_fetch_add(&ortho_rx_bytes, len);
+    } else {
+        atomic_fetch_add(&ortho_rx_fallback, 1);
+        return false; /* queue rejected and freed p; legacy path may retry */
+    }
+    return true;
+}
+#endif
 
 #if EH_HOST_PORT_SDIO_HOST_RX_MODE != EH_HOST_PORT_SDIO_HOST_STREAMING_MODE
 /* SDIO packet mode. */
@@ -1332,7 +1378,7 @@ static esp_err_t sdio_packet_push_data_to_queue(uint8_t * buf, uint32_t buf_len)
 	uint16_t len = 0;
 	uint16_t offset = 0;
 
-	if (!is_valid_sdio_rx_packet(buf, &len, &offset)) {
+	if (!is_valid_sdio_rx_packet(buf, buf_len, &len, &offset)) {
 		ESP_LOGW(TAG, "Dropping packet");
 		sdio_buffer_free(buf);
 		return ESP_FAIL;
@@ -1362,7 +1408,7 @@ static esp_err_t sdio_push_aggr_to_queue(uint8_t *buf, uint32_t buf_len)
 		if (le16toh(dh->len) == 0)
 			goto out_ok;                        /* terminator or block pad */
 
-		if (!is_valid_sdio_rx_packet(buf, &len, &offset)) {
+		if (!is_valid_sdio_rx_packet(buf, buf_len, &len, &offset)) {
 			sdio_rx_stream_drops++;
 			ESP_LOGE(TAG, "aggr rx: invalid sub-frame (drop#%lu, remaining=%lu of "
 			         "aggr_len=%lu, subframes_ok=%u)",
@@ -1378,6 +1424,13 @@ static esp_err_t sdio_push_aggr_to_queue(uint8_t *buf, uint32_t buf_len)
 			return ESP_FAIL;
 		}
 
+		bool direct = false;
+#if defined(CONFIG_PORTALL_P4_RX_ENGINE) && CONFIG_PORTALL_P4_RX_ENGINE
+		direct = portall_rx_direct_enqueue(buf, len, offset);
+#endif
+		if (direct) {
+			subframes++;
+		} else {
 		uint8_t *pkt_rxbuff = sdio_buffer_alloc(MEMSET_REQUIRED);
 		if (!pkt_rxbuff) {
 			if (!mempool_oom_logged) {
@@ -1394,6 +1447,7 @@ static esp_err_t sdio_push_aggr_to_queue(uint8_t *buf, uint32_t buf_len)
 			if (sdio_push_pkt_to_queue(pkt_rxbuff, len, offset))
 				ESP_LOGI(TAG, "aggr rx: failed to queue sub-frame");
 			subframes++;
+		}
 		}
 		uint32_t aligned = (packet_size + 3u) & ~3u;
 		if (aligned >= buf_len)
@@ -1481,7 +1535,9 @@ static esp_err_t sdio_streaming_push_data_to_queue(uint8_t * buf, uint32_t buf_l
 	}
 
 	do {
-		if (!is_valid_sdio_rx_packet(buf, &len, &offset)) {
+		if (buf_len < sizeof(struct esp_payload_header))
+			return ESP_FAIL;
+		if (!is_valid_sdio_rx_packet(buf, buf_len, &len, &offset)) {
 			/* Drop rest of stream — undecodable after this error. */
 			struct esp_payload_header *dh = (struct esp_payload_header *)buf;
 
@@ -1506,6 +1562,16 @@ static esp_err_t sdio_streaming_push_data_to_queue(uint8_t * buf, uint32_t buf_l
 			}
 			return ESP_FAIL;
 		}
+		packet_size = (uint32_t)len + offset;
+		if (packet_size > buf_len)
+			return ESP_FAIL;
+#if defined(CONFIG_PORTALL_P4_RX_ENGINE) && CONFIG_PORTALL_P4_RX_ENGINE
+		if (portall_rx_direct_enqueue(buf, len, offset)) {
+			buf_len -= packet_size;
+			buf += packet_size;
+			continue;
+		}
+#endif
 		pkt_rxbuff = sdio_buffer_alloc(MEMSET_REQUIRED);
 		if (!pkt_rxbuff) {
 			if (!mempool_oom_logged) {
@@ -1606,6 +1672,12 @@ static void sdio_data_to_rx_buf_task(void *pvParameters)
 		if (s_running && sem_double_buf_free)
 			eh_host_port_sem_post(sem_double_buf_free);
         if (portall_p4_due(&since, &elapsed)) {
+#if defined(CONFIG_PORTALL_P4_RX_ENGINE) && CONFIG_PORTALL_P4_RX_ENGINE
+            ESP_LOGI("portall.p4", "ortho_rx direct=%" PRIu32 " B=%" PRIu32 " fallback=%" PRIu32,
+                     atomic_exchange(&ortho_rx_direct, 0),
+                     atomic_exchange(&ortho_rx_bytes, 0),
+                     atomic_exchange(&ortho_rx_fallback, 0));
+#endif
             ESP_LOGI("portall.p4", "drain ms=%" PRIi64 " n=%" PRIu32
                 " B=%" PRIu64 " us=%" PRIu64 " max_us=%" PRIu32 " fail=%" PRIu32
                 " core0=%" PRIu32 " core1=%" PRIu32,
@@ -1975,8 +2047,7 @@ static void sdio_process_rx_task(void *pvParameters)
 		buf_handle = &buf_handle_l;
 
 		ESP_LOGV(TAG, "bus_rx: iftype:%d", (int)buf_handle->if_type);
-		ESP_HEXLOGV("bus_rx", buf_handle->priv_buffer_handle,
-				buf_handle->payload_len+EH_ESP_PAYLOAD_HEADER_OFFSET, 32);
+		ESP_HEXLOGV("bus_rx", buf_handle->payload, buf_handle->payload_len, 32);
 
 		if (buf_handle->if_type == ESP_SERIAL_IF) {
 			serial_rx_handler(buf_handle);
@@ -1992,6 +2063,15 @@ static void sdio_process_rx_task(void *pvParameters)
                     packets++;
                     bytes += buf_handle->payload_len;
                     portall_p4_sample_core(cores);
+#if defined(CONFIG_PORTALL_P4_RX_ENGINE) && CONFIG_PORTALL_P4_RX_ENGINE
+                    if (buf_handle->free_buf_handle == portall_rx_payload_free) {
+                        copy_payload = buf_handle->payload;
+                        /* Transfer ownership before callback (may free synchronously). */
+                        buf_handle->priv_buffer_handle = NULL;
+                        buf_handle->free_buf_handle = NULL;
+                    } else
+#endif
+                    {
 #if defined(CONFIG_SPIRAM) && CONFIG_SPIRAM
 					copy_payload = heap_caps_malloc(buf_handle->payload_len,
 							MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -2015,6 +2095,9 @@ static void sdio_process_rx_task(void *pvParameters)
 					memcpy(copy_payload, buf_handle->payload, buf_handle->payload_len);
                     portall_p4_time(&copy_us, &copy_max, start);
 					EH_HOST_PORT_FREE_PTR_WITH_FUNC(buf_handle->free_buf_handle, buf_handle->priv_buffer_handle);
+                    buf_handle->priv_buffer_handle = NULL;
+                    buf_handle->free_buf_handle = NULL;
+                    }
 
 #if ESP_PKT_STATS
 				if (buf_handle->if_type == ESP_STA_IF)
@@ -2265,7 +2348,7 @@ static void *bus_init_internal(void)
 	sdio_rx_staging_prealloc_done = false;
 #endif
 
-	sem_double_buf_xfer_data = eh_host_port_sem_create();
+	sem_double_buf_xfer_data = eh_host_port_sem_create_counting(EH_HOST_PORT_SDIO_RX_STAGING_SLOTS);
 	assert(sem_double_buf_xfer_data);
 	eh_host_port_sem_try_wait(sem_double_buf_xfer_data);
 

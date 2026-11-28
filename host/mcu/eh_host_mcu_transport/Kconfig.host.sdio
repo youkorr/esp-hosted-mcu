@@ -28,6 +28,16 @@ if ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO
 		     packet allocations, clocks, wire protocol or Wi-Fi handoff.
 		     The free-space guard is advisory, not a reservation.
 
+	config PORTALL_P4_RX_ENGINE
+		bool "Experimental Ortho single-copy Wi-Fi RX engine"
+		depends on IDF_TARGET_ESP32P4 && ESP_HOSTED_HOST_SDIO_RX_STREAMING_MODE
+		default n
+		help
+		  Copy validated STA/AP payload directly from the reusable SDIO
+		  staging slot into a heap allocation owned by the Wi-Fi consumer.
+		  Preserve queue ordering, RPC/BT path and C6 wire protocol.
+		  Default off; fallback to legacy path if allocation fails.
+
 	# ── Slot selection ──────────────────────────────────────────────────
 
 	choice ESP_HOSTED_SDIO_SLOT_CHOICE
