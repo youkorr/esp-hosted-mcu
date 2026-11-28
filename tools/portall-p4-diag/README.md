@@ -53,7 +53,7 @@ external_components:
   - source:
       type: git
       url: https://github.com/youkorr/esp-hosted-mcu.git
-      ref: experimental-p4-sdio-diag
+      ref: experimental-p4-dualcore
       path: tools/esphome
     components: [portall_hosted_override]
     refresh: 0s
@@ -65,5 +65,32 @@ INFO so IDF native diagnostic messages are compiled in. Clean build files
 when switching the override on or off. Removing the helper and cleaning
 the build restores the normal dependency resolution; restore the original
 framework component reference if desired, but verify the selected driver.
-The helper pins the exact instrumented driver commit e0538c9, not a moving
+The helper pins the exact instrumented driver commit 65e0b39, not a moving
 branch. The CI verifies byte-for-byte source identity and the ELF tag.
+
+## Dual-core experiment
+
+This branch adds CONFIG_PORTALL_P4_SDIO_AFFINITY, an ESP32-P4-only integer
+Kconfig setting. The default 0 leaves the scheduler free. Value 1 pins all
+four SDIO workers to core 0; value 2 pins read/write to core 0 and drain /
+Wi-Fi handoff to core 1. Portall's JPEG and draw tasks remain on core 1;
+Portall sockets, lwIP and audio keep their existing affinity and priority.
+No task or queue is added. The worker creation wrapper preserves stack
+allocation and teardown semantics. No bus clock or TCP setting is changed.
+
+Add this key inside the existing esp32.framework.sdkconfig_options map:
+
+```yaml
+CONFIG_PORTALL_P4_SDIO_AFFINITY: "0"
+```
+
+Clean and compile for each of 0, 1, 2; keep all other settings identical.
+The boot line portall.p4 affinity confirms the compiled profile. read,
+drain, wifi reports add core0/core1 activity samples at a single point per
+successful read, completed drain batch, or offered Wi-Fi payload; these are
+not CPU utilization, task residency or cycle counts. Compare identical clip
+and duration, report FPS, audio glitches, TCP retransmissions and the P4
+counters. Reject a profile with watchdog, boot, audio or transport regressions.
+No C6 firmware update is required. Return to the validated diagnostic branch
+for rollback, clean build files. CI matrix verifies source identity, selected
+Kconfig value and ELF diagnostic strings, not hardware performance.

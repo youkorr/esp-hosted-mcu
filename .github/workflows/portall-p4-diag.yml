@@ -1,12 +1,17 @@
-name: Portall P4 SDIO diagnostics
+name: Portall P4 dualcore A-B-C
 on:
   push:
-    branches: [experimental-p4-sdio-diag]
+    branches: [experimental-p4-dualcore]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   p4:
+    strategy:
+      fail-fast: false
+      matrix:
+        affinity: [0, 1, 2]
+    name: P4 SDIO affinity ${{ matrix.affinity }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     container:
@@ -29,6 +34,8 @@ jobs:
               type: esp-idf
               version: 6.1.1
               log_level: INFO
+              sdkconfig_options:
+                CONFIG_PORTALL_P4_SDIO_AFFINITY: "AFFINITY_TO_TEST"
               advanced:
                 enable_idf_experimental_features: true
                 compiler_optimization: PERF
@@ -60,13 +67,17 @@ jobs:
             d3_pin: GPIO17
             use_psram: true
           YAML
+          sed -i 's/AFFINITY_TO_TEST/${{ matrix.affinity }}/' ci-p4/portall-p4.yaml
           esphome compile ci-p4/portall-p4.yaml
           BUILD=ci-p4/.esphome/build/portall-p4-diag-ci
           DRIVER=host/mcu/eh_host_mcu_transport/src/eh_host_bus_sdio.c
           cat "$BUILD/components/portall_hosted_override/idf_component.yml"
           cat "$BUILD/dependencies.lock"
-          cmp "$DRIVER" "$BUILD/managed_components/espressif__esp_hosted/$DRIVER"
+          for FILE in "$DRIVER" port/os/include/eh_host_port_task.h port/os/idf/src/eh_host_port_task.c host/mcu/eh_host_mcu_transport/Kconfig.host.sdio; do
+            cmp "$FILE" "$BUILD/managed_components/espressif__esp_hosted/$FILE"
+          done
+          grep -Fx 'CONFIG_PORTALL_P4_SDIO_AFFINITY=${{ matrix.affinity }}' "$BUILD/sdkconfig.portall-p4-diag-ci"
           grep -E '^CONFIG_LOG_(DEFAULT_LEVEL|MAXIMUM_LEVEL|VERSION)' "$BUILD/sdkconfig.portall-p4-diag-ci"
           ELF=$(find ci-p4 -name firmware.elf -print -quit)
           test -n "$ELF"
-          python3 -c 'import sys; assert b"portall.p4" in open(sys.argv[1], "rb").read(), "P4 diagnostic tag absent from ELF"' "$ELF"
+          python3 -c 'import sys; data=open(sys.argv[1], "rb").read(); assert all(s in data for s in (b"portall.p4", b"affinity=", b"core0=", b"core1=")), "dualcore diagnostics absent from ELF"' "$ELF"
