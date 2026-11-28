@@ -1,7 +1,7 @@
-name: Portall P4 dualcore A-B-C
+name: Portall P4 Ortho RX A-B
 on:
   push:
-    branches: [experimental-p4-dualcore]
+    branches: [experimental-sdio-ortho-rx]
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,8 +10,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        affinity: [0, 1, 2]
-    name: P4 SDIO affinity ${{ matrix.affinity }}
+        rx_sram: [0, 1]
+    name: P4 SDIO RX SRAM ${{ matrix.rx_sram }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     container:
@@ -35,7 +35,8 @@ jobs:
               version: 6.1.1
               log_level: INFO
               sdkconfig_options:
-                CONFIG_PORTALL_P4_SDIO_AFFINITY: "AFFINITY_TO_TEST"
+                CONFIG_PORTALL_P4_SDIO_AFFINITY: "1"
+                CONFIG_PORTALL_P4_RX_SRAM: "RX_SRAM_TO_TEST"
               advanced:
                 enable_idf_experimental_features: true
                 compiler_optimization: PERF
@@ -67,7 +68,7 @@ jobs:
             d3_pin: GPIO17
             use_psram: true
           YAML
-          sed -i 's/AFFINITY_TO_TEST/${{ matrix.affinity }}/' ci-p4/portall-p4.yaml
+          sed -i 's/RX_SRAM_TO_TEST/${{ matrix.rx_sram }}/' ci-p4/portall-p4.yaml
           esphome compile ci-p4/portall-p4.yaml
           BUILD=ci-p4/.esphome/build/portall-p4-diag-ci
           DRIVER=host/mcu/eh_host_mcu_transport/src/eh_host_bus_sdio.c
@@ -76,8 +77,9 @@ jobs:
           for FILE in "$DRIVER" port/os/include/eh_host_port_task.h port/os/idf/src/eh_host_port_task.c host/mcu/eh_host_mcu_transport/Kconfig.host.sdio; do
             cmp "$FILE" "$BUILD/managed_components/espressif__esp_hosted/$FILE"
           done
-          grep -Fx 'CONFIG_PORTALL_P4_SDIO_AFFINITY=${{ matrix.affinity }}' "$BUILD/sdkconfig.portall-p4-diag-ci"
+          grep -Fx 'CONFIG_PORTALL_P4_SDIO_AFFINITY=1' "$BUILD/sdkconfig.portall-p4-diag-ci"
+          grep -Fx 'CONFIG_PORTALL_P4_RX_SRAM=${{ matrix.rx_sram }}' "$BUILD/sdkconfig.portall-p4-diag-ci"
           grep -E '^CONFIG_LOG_(DEFAULT_LEVEL|MAXIMUM_LEVEL|VERSION)' "$BUILD/sdkconfig.portall-p4-diag-ci"
           ELF=$(find ci-p4 -name firmware.elf -print -quit)
           test -n "$ELF"
-          python3 -c 'import sys; data=open(sys.argv[1], "rb").read(); assert all(s in data for s in (b"portall.p4", b"affinity=", b"core0=", b"core1=")), "dualcore diagnostics absent from ELF"' "$ELF"
+          python3 -c 'import sys; data=open(sys.argv[1], "rb").read(); assert all(s in data for s in (b"portall.p4", b"affinity=", b"core0=", b"core1=", b"ortho_rx profile=", b"ortho_rx stage=")), "Ortho RX diagnostics absent from ELF"' "$ELF"

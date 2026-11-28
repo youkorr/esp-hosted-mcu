@@ -5,5 +5,5 @@ overrides:
       with:
         espressif/esp_hosted:
           git: https://github.com/youkorr/esp-hosted-mcu.git
-          version: 65e0b39e7624a57d41b63faee82144f9f079ae9c
+          version: b996f0bc2880341a8a5c542b3a12a5f9fc677611
       reason: "Use the Portall instrumented SDIO driver for all hosted dependencies"

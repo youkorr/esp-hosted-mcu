@@ -94,3 +94,19 @@ counters. Reject a profile with watchdog, boot, audio or transport regressions.
 No C6 firmware update is required. Return to the validated diagnostic branch
 for rollback, clean build files. CI matrix verifies source identity, selected
 Kconfig value and ELF diagnostic strings, not hardware performance.
+
+
+## Ortho RX placement experiment
+
+Branch `experimental-sdio-ortho-rx` is based on the dualcore build. Keep the official C6 firmware and existing Portall settings. The project-local external override pins driver b996f0bc2880341a8a5c542b3a12a5f9fc677611. Set affinity 1 for both A/B runs, change only:
+
+```yaml
+esp32:
+  framework:
+    log_level: INFO
+    sdkconfig_options:
+      CONFIG_PORTALL_P4_SDIO_AFFINITY: "1"
+      CONFIG_PORTALL_P4_RX_SRAM: "0"
+```
+
+Use 0 for the original allocator, 1 to try SRAM first for aligned streaming staging slots only. With profile 1 the internal DMA free-space guard is 96 KiB, advisory only; fallback uses the original allocator, which may itself use SRAM. No new queue, slot, protocol, DMA transaction, Wi-Fi buffer, ownership or C6 change. Actual placement is logged for each successful negotiated staging grow (`ortho_rx stage=... memory=SRAM/external dma_free=... dma_min=... dma_largest=...`); heap quantities are bytes, minimum is lifetime minimum. The boot profile log alone does not establish placement. Existing read/drain/wifi reports retain activity-driven timing. Compare same clip and exact settings, including audio, record internal heap, JPEG latency and TCP throughput. If both variants allocate the same memory, the experiment is inconclusive. Stop if memory pressure or instability increases. Clean build files when changing the profile. CI checks source provenance, sdkconfig and ELF strings; no hardware performance claim. Neither the mempool nor the per-packet copies have been changed yet. Return to 0 or the previous branch to roll back.
