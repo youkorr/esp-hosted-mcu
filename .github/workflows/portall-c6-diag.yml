@@ -1,0 +1,49 @@
+name: Portall C6 diagnostic firmware
+on:
+  push:
+    branches: [experimental-c6-portall-diag]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  c6:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    container:
+      image: espressif/idf:v5.5.6
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: esphome/esp-hosted-firmware
+          ref: v3.1.0
+          path: firmware-overlay
+      - name: Build original 3.1.0 C6 profile with diagnostic counters
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          PROJECT=examples/bluetooth/esp_hosted_nimble/bleprph_wifi_coex/cp
+          mkdir -p "$PROJECT/components"
+          cp -r firmware-overlay/slave-overlay "$PROJECT/components/esp_now_hosted"
+          cp tools/portall-c6-diag/diag.c "$PROJECT/components/esp_now_hosted/"
+          sed -i 's/SRCS          "esp_now_hosted_slave.c"/SRCS          "esp_now_hosted_slave.c" "diag.c"/' "$PROJECT/components/esp_now_hosted/CMakeLists.txt"
+          printf '\ntarget_link_libraries(${COMPONENT_LIB} INTERFACE "-u portall_diag_init")\n' >> "$PROJECT/components/esp_now_hosted/CMakeLists.txt"
+          cd "$PROJECT"
+          sed -i '/^CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=/d' sdkconfig.defaults
+          sed -i '/^CONFIG_COMPILER_OPTIMIZATION_\(PERF\|SIZE\|DEBUG\|NONE\)=/d' sdkconfig.defaults*
+          printf '\nCONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=y\nCONFIG_ESP_HOSTED_CP_FEAT_WIFI_EXT_ENT=y\nCONFIG_COMPILER_OPTIMIZATION_SIZE=y\nCONFIG_EH_TRANSPORT_CP_SDIO_MODE_SW_AGGR=y\n' >> sdkconfig.defaults
+          echo 3.1.0 > version.txt
+          idf.py set-target esp32c6
+          idf.py build
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          cp build/eh_cp_bt_wifi_hosted_hci_mcu.bin "$GITHUB_WORKSPACE/artifacts/network_adapter_esp32c6.bin"
+          cp sdkconfig "$GITHUB_WORKSPACE/artifacts/sdkconfig.c6"
+          cd "$GITHUB_WORKSPACE/artifacts"
+          test "$(stat -c %s network_adapter_esp32c6.bin)" -le 1572864
+          test "$(dd if=network_adapter_esp32c6.bin bs=1 skip=48 count=32 2>/dev/null | tr -d '\0')" = 3.1.0
+          grep '^CONFIG_EH_TRANSPORT_CP_SDIO_MODE_SW_AGGR=y$' sdkconfig.c6
+          sha256sum network_adapter_esp32c6.bin > network_adapter_esp32c6.bin.sha256
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: portall-c6-diagnostic-3.1.0
+          path: artifacts/

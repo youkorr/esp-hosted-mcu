@@ -14,6 +14,9 @@
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include <stdio.h>
+#include <inttypes.h>
 #include "eh_log.h"
 #include "eh_transport_cp.h"
 #include "sdio_slave_api.h"
@@ -157,11 +160,75 @@ static TaskHandle_t rx_reader;           /* set while inside sdio_slave_recv() *
 static bool rx_stopping;                 /* cleared only by sdio_init */
 static EventGroupHandle_t rx_eg;
 
+/* Portall diagnostic build: interval counters, never alter payloads or queues.
+ * Snapshot is called by the peer-data request handler, not the SDIO task.
+ * No logs, allocation or RPC on the packet path. */
+typedef struct {
+    uint32_t offered, offered_bytes, q_full, q_peak, q_wait_us, q_wait_max_us, q_fail;
+    uint32_t packed, transfers, tx_bytes, tx_us, tx_max_us, tx_fail;
+} portall_diag_t;
+static portall_diag_t portall_diag;
+static portMUX_TYPE portall_diag_lock = portMUX_INITIALIZER_UNLOCKED;
+static int64_t portall_diag_last_us;
+
+static void portall_diag_queue(unsigned depth, unsigned bytes, uint32_t elapsed, bool ok)
+{
+    taskENTER_CRITICAL(&portall_diag_lock);
+    portall_diag.offered++;
+    portall_diag.offered_bytes += bytes;
+    if (depth >= SDIO_Q_DEPTH_OTHERS) portall_diag.q_full++;
+    if (depth > portall_diag.q_peak) portall_diag.q_peak = depth;
+    portall_diag.q_wait_us += elapsed;
+    if (elapsed > portall_diag.q_wait_max_us) portall_diag.q_wait_max_us = elapsed;
+    if (!ok) portall_diag.q_fail++;
+    taskEXIT_CRITICAL(&portall_diag_lock);
+}
+
+static void portall_diag_tx(size_t bytes, uint32_t elapsed, esp_err_t ret)
+{
+    taskENTER_CRITICAL(&portall_diag_lock);
+    portall_diag.transfers++;
+    if (ret == ESP_OK) portall_diag.tx_bytes += bytes;
+    else portall_diag.tx_fail++;
+    portall_diag.tx_us += elapsed;
+    if (elapsed > portall_diag.tx_max_us) portall_diag.tx_max_us = elapsed;
+    taskEXIT_CRITICAL(&portall_diag_lock);
+}
+
+/* Caller supplies a bounded buffer. All counters cover one request interval;
+ * first interval includes boot and must not be compared to steady state. */
+int portall_c6_diag_snapshot(char *out, size_t cap)
+{
+    const int64_t now = esp_timer_get_time();
+    portall_diag_t d;
+    uint32_t ms;
+    taskENTER_CRITICAL(&portall_diag_lock);
+    d = portall_diag;
+    memset(&portall_diag, 0, sizeof(portall_diag));
+    ms = (uint32_t)((now - portall_diag_last_us) / 1000);
+    portall_diag_last_us = now;
+    taskEXIT_CRITICAL(&portall_diag_lock);
+    return snprintf(out, cap,
+        "v=1 ms=%" PRIu32 " mode=%d aggr_cap=%" PRIu32
+        " offered=%" PRIu32 " offered_B=%" PRIu32 " qfull=%" PRIu32
+        " qpeak=%" PRIu32 "/32 qwait_us=%" PRIu32 " qmax_us=%" PRIu32 " qfail=%" PRIu32
+        " packed=%" PRIu32 " tx=%" PRIu32 " tx_B=%" PRIu32 " tx_us=%" PRIu32
+        " txmax_us=%" PRIu32 " txfail=%" PRIu32 " heap=%u heap_min=%u largest=%u",
+        ms, TX_MODE, sdio_rx_buf_size, d.offered, d.offered_bytes, d.q_full,
+        d.q_peak, d.q_wait_us, d.q_wait_max_us, d.q_fail, d.packed, d.transfers,
+        d.tx_bytes, d.tx_us, d.tx_max_us, d.tx_fail,
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+        (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+}
+
 static inline esp_err_t sdio_tx_locked(uint8_t *buf, size_t len)
 {
 	esp_err_t r;
 	if (s_sdio_tx_mtx) xSemaphoreTake(s_sdio_tx_mtx, portMAX_DELAY);
+	const uint32_t start = (uint32_t)esp_timer_get_time();
 	r = sdio_slave_transmit(buf, len);
+	portall_diag_tx(len, (uint32_t)esp_timer_get_time() - start, r);
 	if (s_sdio_tx_mtx) xSemaphoreGive(s_sdio_tx_mtx);
 	return r;
 }
@@ -342,6 +409,9 @@ static void process_tx_queue(QueueHandle_t q, uint16_t queued, uint8_t *aggr_buf
 			queued--;
 
 		aggr_len += build_frame(aggr_buf + aggr_len, &buf);
+		taskENTER_CRITICAL(&portall_diag_lock);
+		portall_diag.packed++;
+		taskEXIT_CRITICAL(&portall_diag_lock);
 #ifdef CONFIG_EH_TRANSPORT_CP_SDIO_AGGR_TRACE
 		nframes++;
 #endif
@@ -578,7 +648,13 @@ static int32_t sdio_write(interface_handle_t *handle, interface_buffer_handle_t 
 	prio = (q.if_type == ESP_SERIAL_IF) ? PRIO_Q_SERIAL :
 	       (q.if_type == ESP_HCI_IF)    ? PRIO_Q_BT : PRIO_Q_OTHERS;
 
-	if (xQueueSend(to_host_queue[prio], &q, portMAX_DELAY) != pdTRUE) {
+	const bool bulk = prio == PRIO_Q_OTHERS;
+	const unsigned depth = bulk ? uxQueueMessagesWaiting(to_host_queue[prio]) : 0;
+	const uint32_t start = bulk ? (uint32_t)esp_timer_get_time() : 0;
+	const unsigned bytes = q.payload_len;
+	const BaseType_t sent = xQueueSend(to_host_queue[prio], &q, portMAX_DELAY);
+	if (bulk) portall_diag_queue(depth, bytes, (uint32_t)esp_timer_get_time() - start, sent == pdTRUE);
+	if (sent != pdTRUE) {
 		free_tx_buf(&q);
 		return ESP_FAIL;
 	}
