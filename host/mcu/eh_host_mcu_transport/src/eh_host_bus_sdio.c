@@ -43,6 +43,8 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include <inttypes.h>
 
 #include "eh_host_port_err.h"
 #include "eh_host_port_dma.h"
@@ -130,6 +132,25 @@ struct esp_priv_event {
 #endif
 
 static const char TAG[] = "eh_sdio";
+
+/* Experimental Portall RX timing. Each counter is owned by exactly one
+ * transport worker: no extra locks, tasks, allocations or per-packet logs.
+ * Reports are activity-driven, not synchronized across workers. */
+#define PORTALL_P4_DIAG_INTERVAL_US 10000000LL
+static inline void portall_p4_time(uint64_t *total, uint32_t *peak, int64_t start)
+{
+    uint32_t us = (uint32_t)(esp_timer_get_time() - start);
+    *total += us;
+    if (us > *peak) *peak = us;
+}
+static inline bool portall_p4_due(int64_t *since, int64_t *elapsed)
+{
+    int64_t now = esp_timer_get_time();
+    *elapsed = now - *since;
+    if (*elapsed < PORTALL_P4_DIAG_INTERVAL_US) return false;
+    *since = now;
+    return true;
+}
 
 static void show_config(void)
 {
@@ -1492,6 +1513,9 @@ static void sdio_data_to_rx_buf_task(void *pvParameters)
 {
 	uint8_t * buf;
 	uint32_t len;
+    int64_t since = esp_timer_get_time(), elapsed;
+    uint64_t bytes = 0, drain_us = 0;
+    uint32_t batches = 0, drain_max = 0, failures = 0;
 
 	ESP_LOGI(TAG, "sdio_data_to_rx_buf_task started");
 
@@ -1510,8 +1534,14 @@ static void sdio_data_to_rx_buf_task(void *pvParameters)
 		buf = double_buf.buffer[slot].buf;
 		len = double_buf.buffer[slot].data_len;
 
-		if (sdio_rx_push_data_to_queue(buf, len))
+		int64_t start = esp_timer_get_time();
+		if (sdio_rx_push_data_to_queue(buf, len)) {
+            failures++;
 			ESP_LOGE(TAG, "Failed to push data to rx queue");
+        }
+        portall_p4_time(&drain_us, &drain_max, start);
+        batches++;
+        bytes += len;
 
 #if EH_HOST_PORT_SDIO_HOST_RX_MODE != EH_HOST_PORT_SDIO_HOST_STREAMING_MODE
 		/* Packet mode: ownership transferred — clear stale slot for teardown. */
@@ -1524,6 +1554,13 @@ static void sdio_data_to_rx_buf_task(void *pvParameters)
 		/* Wake sdio_read_task if it is parked waiting for a free slot. */
 		if (s_running && sem_double_buf_free)
 			eh_host_port_sem_post(sem_double_buf_free);
+        if (portall_p4_due(&since, &elapsed)) {
+            ESP_LOGI("portall.p4", "drain ms=%" PRIi64 " n=%" PRIu32
+                " B=%" PRIu64 " us=%" PRIu64 " max_us=%" PRIu32 " fail=%" PRIu32,
+                elapsed / 1000, batches, bytes, drain_us, drain_max, failures);
+            bytes = drain_us = 0;
+            batches = drain_max = failures = 0;
+        }
 	}
 }
 
@@ -1576,6 +1613,9 @@ static void sdio_read_task(void *pvParameters)
 	uint32_t len_to_read;
 	uint8_t *pos;
 	uint32_t interrupts;
+    int64_t since = esp_timer_get_time(), elapsed;
+    uint64_t bytes = 0, read_us = 0, slot_us = 0;
+    uint32_t reads = 0, read_max = 0, slot_max = 0, slot_wait = 0, drops = 0, errors = 0;
 
 #if DO_COMBINED_REG_READ
 	uint32_t *intr_index = NULL;
@@ -1721,8 +1761,13 @@ static void sdio_read_task(void *pvParameters)
 		/* The only buffer is shared with the drain task. Do not read into
 		 * it until that task has copied the previous transfer out. */
 		SDIO_DRV_UNLOCK();
-		while (s_running && double_buf.count > 0)
-			eh_host_port_sem_wait_ms(sem_double_buf_free, EH_HOST_PORT_WAIT_FOREVER);
+        if (s_running && double_buf.count > 0) {
+            int64_t start = esp_timer_get_time();
+            slot_wait++;
+		    while (s_running && double_buf.count > 0)
+			    eh_host_port_sem_wait_ms(sem_double_buf_free, EH_HOST_PORT_WAIT_FOREVER);
+            portall_p4_time(&slot_us, &slot_max, start);
+        }
 		if (!s_running) {
 			/* Deinit force-cancels this task. Returning would self-delete
 			 * and race with that cancel. */
@@ -1742,6 +1787,7 @@ static void sdio_read_task(void *pvParameters)
 
 		data_left = len_from_slave;
 		pos = rxbuff;
+        int64_t read_start = esp_timer_get_time();
 
 		do {
 			len_to_read = data_left;
@@ -1766,16 +1812,20 @@ static void sdio_read_task(void *pvParameters)
 			data_left -= len_to_read;
 			pos += len_to_read;
 		} while (data_left);
+        portall_p4_time(&read_us, &read_max, read_start);
 
 		SDIO_DRV_UNLOCK();
 
 		if (unlikely(ret)) {
+			errors++;
 			/* The slave keeps the bytes of a failed read, so the count stays.
 			 * A re-read does not clear the bus; only a reset does. */
 			sdio_link_failed("RX data read failed");
 			continue;
 		}
 
+        reads++;
+        bytes += len_from_slave;
 		sdio_rx_byte_count += len_from_slave;
 		sdio_rx_byte_count = sdio_rx_byte_count % ESP_RX_BYTE_MAX;
 
@@ -1793,8 +1843,13 @@ static void sdio_read_task(void *pvParameters)
 		 * (the slave holds later frames in its send queue), so nothing is lost.
 		 * Drop only if the drain task is genuinely stuck. */
 		int waits = SDIO_RX_SLOT_WAIT_RETRIES;
-		while (s_running && double_buf.count >= EH_HOST_PORT_SDIO_RX_STAGING_SLOTS - 1 && waits-- > 0)
-			eh_host_port_sem_wait_ms(sem_double_buf_free, SDIO_RX_SLOT_WAIT_MS);
+        if (s_running && double_buf.count >= EH_HOST_PORT_SDIO_RX_STAGING_SLOTS - 1) {
+            int64_t start = esp_timer_get_time();
+            slot_wait++;
+		    while (s_running && double_buf.count >= EH_HOST_PORT_SDIO_RX_STAGING_SLOTS - 1 && waits-- > 0)
+			    eh_host_port_sem_wait_ms(sem_double_buf_free, SDIO_RX_SLOT_WAIT_MS);
+            portall_p4_time(&slot_us, &slot_max, start);
+        }
 
 		if (double_buf.count < EH_HOST_PORT_SDIO_RX_STAGING_SLOTS - 1) {
 			double_buf.buffer[double_buf.head].data_len = len_from_slave;
@@ -1803,6 +1858,7 @@ static void sdio_read_task(void *pvParameters)
 			if (s_running && sem_double_buf_xfer_data)
 				eh_host_port_sem_post(sem_double_buf_xfer_data);
 		} else {
+			drops++;
 			sdio_rx_free_buffer(rxbuff);
 #if EH_HOST_PORT_SDIO_HOST_RX_MODE != EH_HOST_PORT_SDIO_HOST_STREAMING_MODE
 			/* Packet mode: clear the un-handed-off `head` slot so teardown
@@ -1814,6 +1870,16 @@ static void sdio_read_task(void *pvParameters)
 				         (unsigned long)(++sdio_rx_slot_drops));
 		}
 #endif
+        if (portall_p4_due(&since, &elapsed)) {
+            ESP_LOGI("portall.p4", "read ms=%" PRIi64 " slots=%d n=%" PRIu32
+                " B=%" PRIu64 " us=%" PRIu64 " max_us=%" PRIu32
+                " slot_wait=%" PRIu32 " slot_us=%" PRIu64 " slot_max_us=%" PRIu32
+                " drops=%" PRIu32 " read_err=%" PRIu32,
+                elapsed / 1000, EH_HOST_PORT_SDIO_RX_STAGING_SLOTS, reads, bytes,
+                read_us, read_max, slot_wait, slot_us, slot_max, drops, errors);
+            bytes = read_us = slot_us = 0;
+            reads = read_max = slot_max = slot_wait = drops = errors = 0;
+        }
 		}
 }
 
@@ -1825,6 +1891,10 @@ static void sdio_process_rx_task(void *pvParameters)
 
 	(void)pvParameters;
 	struct esp_priv_event *event = NULL;
+    int64_t since = esp_timer_get_time(), elapsed;
+    uint64_t bytes = 0, alloc_us = 0, copy_us = 0, deliver_us = 0;
+    uint32_t packets = 0, alloc_max = 0, copy_max = 0, deliver_max = 0;
+    uint32_t fallback = 0, alloc_fail = 0, deliver_err = 0;
 
 	while (s_running) {
 		eh_host_port_task_delay_ms((100));
@@ -1863,30 +1933,42 @@ static void sdio_process_rx_task(void *pvParameters)
 					 * queued Wi-Fi RX payloads do not exhaust internal RAM.
 					 * This allocation is CPU-only, not a SDIO DMA buffer. */
 					uint8_t *copy_payload = NULL;
+                    int64_t start = esp_timer_get_time();
+                    packets++;
+                    bytes += buf_handle->payload_len;
 #if defined(CONFIG_SPIRAM) && CONFIG_SPIRAM
 					copy_payload = heap_caps_malloc(buf_handle->payload_len,
 							MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 #endif
-					if (!copy_payload)
+					if (!copy_payload) {
+                        fallback++;
 						copy_payload = malloc(buf_handle->payload_len);
+                    }
+                    portall_p4_time(&alloc_us, &alloc_max, start);
 					assert(buf_handle->payload_len);
 					assert(buf_handle->payload);
 					if (!copy_payload) {
+                        alloc_fail++;
 						ESP_LOGE(TAG, "bus_rx: payload copy alloc failed len=%u",
 							 (unsigned int)buf_handle->payload_len);
 						EH_HOST_PORT_FREE_PTR_WITH_FUNC(buf_handle->free_buf_handle,
 								buf_handle->priv_buffer_handle);
 						continue;
 					}
+					start = esp_timer_get_time();
 					memcpy(copy_payload, buf_handle->payload, buf_handle->payload_len);
+                    portall_p4_time(&copy_us, &copy_max, start);
 					EH_HOST_PORT_FREE_PTR_WITH_FUNC(buf_handle->free_buf_handle, buf_handle->priv_buffer_handle);
 
 #if ESP_PKT_STATS
 				if (buf_handle->if_type == ESP_STA_IF)
 					pkt_stats.sta_rx_out++;
 #endif
+                start = esp_timer_get_time();
 				ret = chan_arr[buf_handle->if_type]->rx(chan_arr[buf_handle->if_type]->api_chan,
 						copy_payload, copy_payload, buf_handle->payload_len);
+                portall_p4_time(&deliver_us, &deliver_max, start);
+                if (ret) deliver_err++;
 				/* Older wifi-remote required caller to free on error. */
 #ifndef ESP_WIFI_REMOTE_VERSION
 				if (unlikely(ret))
@@ -1927,6 +2009,17 @@ static void sdio_process_rx_task(void *pvParameters)
 		} else {
 			ESP_LOGW(TAG, "unknown type %d ", buf_handle->if_type);
 		}
+
+        if (portall_p4_due(&since, &elapsed)) {
+            ESP_LOGI("portall.p4", "wifi ms=%" PRIi64 " n=%" PRIu32 " B=%" PRIu64
+                " alloc_us=%" PRIu64 " alloc_max_us=%" PRIu32 " fallback=%" PRIu32
+                " alloc_fail=%" PRIu32 " copy_us=%" PRIu64 " copy_max_us=%" PRIu32
+                " deliver_us=%" PRIu64 " deliver_max_us=%" PRIu32 " deliver_err=%" PRIu32,
+                elapsed / 1000, packets, bytes, alloc_us, alloc_max, fallback, alloc_fail,
+                copy_us, copy_max, deliver_us, deliver_max, deliver_err);
+            bytes = alloc_us = copy_us = deliver_us = 0;
+            packets = alloc_max = copy_max = deliver_max = fallback = alloc_fail = deliver_err = 0;
+        }
 
 		/* If buffer was offloaded, that module owns the free. */
 		if (!buf_handle->payload_zcopy) {
