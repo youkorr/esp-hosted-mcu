@@ -13,8 +13,6 @@ class SpeedTest : public Component {
   float get_setup_priority() const override { return setup_priority::LATE; }
   void dump_config() override;
   Result result();
-  bool request_test();
-  void request_failed();
  protected:
   static void task(void *arg);
   void serve();

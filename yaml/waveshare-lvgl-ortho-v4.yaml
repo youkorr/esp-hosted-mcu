@@ -2,7 +2,7 @@
 # Waveshare 7B 1024x600, known LVGL benchmark from ppa-alternative-
 # No Portall application, server, audio, or JPEG streaming.
 # Use the same C6 firmware, network and LVGL workload in both tests.
-# Secrets: wifi_ssid, wifi_password, api_encryption_key, lan_speedtest_key (64 hex), lan_speedtest_url.
+# Secrets: wifi_ssid, wifi_password, api_encryption_key, lan_speedtest_key (64 hex).
 lvgl_ortho:
   id: ortho
   rotation: 180          # the 7B turned over (ESPHome's degrees)
@@ -56,31 +56,6 @@ lan_speedtest:
 network:
   enable_high_performance: true
 
-http_request:
-  timeout: 3s
-  verify_ssl: false
-  follow_redirects: false
-
-script:
-  - id: start_network_bench
-    mode: single
-    then:
-      - if:
-          condition:
-            lambda: return id(lan_bench).request_test();
-          then:
-            - http_request.post:
-                url: !secret lan_speedtest_url
-                request_headers:
-                  X-Speedtest-Key: !secret lan_speedtest_key
-                on_response:
-                  then:
-                    - lambda: |-
-                        if (response->status_code != 202) id(lan_bench).request_failed();
-                on_error:
-                  then:
-                    - lambda: id(lan_bench).request_failed();
-
 logger:
   level: INFO
 
@@ -123,10 +98,6 @@ button:
     name: "LVGL bench"
     on_press:
       - lvgl_bench.run: 60s
-  - platform: template
-    name: "Lancer le test reseau"
-    on_press:
-      - script.execute: start_network_bench
 
 # One screen for both network tests and whole-screen LVGL benchmark.
 lvgl:
@@ -249,19 +220,12 @@ lvgl:
                   text: "--"
                   text_font: montserrat_24
                   text_color: 0xFFFFFF
-        - button:
+        - label:
             x: 36
-            y: 524
-            width: 320
-            height: 60
-            bg_color: 0x245C91
-            on_click:
-              - script.execute: start_network_bench
-            widgets:
-              - label:
-                  align: CENTER
-                  text: "Lancer Speedtest"
-                  text_font: montserrat_20
+            y: 532
+            text: "Speedtest depuis Unraid"
+            text_font: montserrat_20
+            text_color: 0xB8C4D9
         - button:
             x: 380
             y: 524
@@ -398,13 +362,12 @@ interval:
                 last = r;
                 const char *state = "En attente du test depuis Unraid";
                 switch (r.phase) {
-                  case 'Q': state = "Demande envoyee au serveur LAN..."; break;
                   case 'R': state = "Reception TCP en cours..."; break;
                   case 'r': state = "RX mesure - attente TX"; break;
                   case 'T': state = "Emission TCP en cours..."; break;
                   case 'W': state = "Verification des resultats..."; break;
                   case 'D': state = "Test termine - resultats verifies"; break;
-                  case 'E': state = "Echec - verifier serveur LAN, IP et cle"; break;
+                  case 'E': state = "Echec - verifier le terminal Unraid"; break;
                 }
                 lv_label_set_text(id(net_state), state);
                 if (r.rx) lv_label_set_text_fmt(id(net_rx), "%u.%02u", (unsigned) (r.rx / 100), (unsigned) (r.rx % 100));
