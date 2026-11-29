@@ -17,10 +17,17 @@ jobs:
     container: espressif/idf:${{ matrix.idf }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: esp_hosted
+          submodules: recursive
+          fetch-depth: 0
       - name: Build upstream Wi-Fi iperf example
         shell: bash
         run: |
           set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/esp_hosted"
+          cd "$GITHUB_WORKSPACE/esp_hosted"
+          git submodule status --recursive
           . "${IDF_PATH}/export.sh"
           cd examples/wifi/iperf/mcu_host
           cat > sdkconfig.ortho-ci <<'EOF'
