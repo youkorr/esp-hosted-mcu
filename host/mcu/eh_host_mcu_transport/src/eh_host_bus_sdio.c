@@ -1219,22 +1219,21 @@ static int is_valid_sdio_rx_packet(uint8_t *rxbuff_a, uint16_t *len_a, uint16_t 
 	return 1;
 }
 
-static esp_err_t sdio_push_pkt_to_queue(uint8_t * rxbuff, uint16_t len, uint16_t offset)
+/* The queue owns owner until it is consumed or drained at teardown. */
+static esp_err_t sdio_push_rx_to_queue(const struct esp_payload_header *h,
+		uint8_t *payload, uint16_t len, void *owner, void (*release)(void *))
 {
 	uint8_t pkt_prio = PRIO_Q_OTHERS;
-	struct esp_payload_header *h= NULL;
 	interface_buffer_handle_t buf_handle;
-
-	h = (struct esp_payload_header *)rxbuff;
 
 	memset(&buf_handle, 0, sizeof(interface_buffer_handle_t));
 
-	buf_handle.priv_buffer_handle = rxbuff;
-	buf_handle.free_buf_handle    = sdio_buffer_free;
+	buf_handle.priv_buffer_handle = owner;
+	buf_handle.free_buf_handle    = release;
 	buf_handle.payload_len        = len;
 	buf_handle.if_type            = h->if_type;
 	buf_handle.if_num             = h->if_num;
-	buf_handle.payload            = rxbuff + offset;
+	buf_handle.payload            = payload;
 	buf_handle.seq_num            = le16toh(h->seq_num);
 	buf_handle.flags              = h->flags;
 	buf_handle.pkt_type           = h->priv_pkt_type;
@@ -1246,15 +1245,48 @@ static esp_err_t sdio_push_pkt_to_queue(uint8_t * rxbuff, uint16_t len, uint16_t
 
 	if( (!from_slave_queue[pkt_prio]) || (!sem_from_slave_queue)) {
 		ESP_LOGI(TAG, "uninitialised from_slave_queue or sem_from_slave_queue");
-		sdio_buffer_free(rxbuff);
+		release(owner);
 		return ESP_FAIL;
 	}
 
-	eh_host_port_queue_send(from_slave_queue[pkt_prio], &buf_handle, EH_HOST_PORT_WAIT_FOREVER);
+	if (eh_host_port_queue_send(from_slave_queue[pkt_prio], &buf_handle,
+			EH_HOST_PORT_WAIT_FOREVER) != EH_HOST_PORT_OK) {
+		release(owner);
+		return ESP_FAIL;
+	}
 	eh_host_port_sem_post(sem_from_slave_queue);
 	return ESP_OK;
-
 }
+
+static esp_err_t sdio_push_pkt_to_queue(uint8_t *rxbuff, uint16_t len, uint16_t offset)
+{
+	return sdio_push_rx_to_queue((struct esp_payload_header *)rxbuff,
+			rxbuff + offset, len, rxbuff, sdio_buffer_free);
+}
+
+#if defined(CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY) && CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY
+/* Ordinary malloc ownership matches the existing Wi-Fi RX callback contract.
+ * Never lend the reusable DMA staging slot or a mempool block to Wi-Fi. */
+static void sdio_rx_payload_free(void *owner)
+{
+	free(owner);
+}
+
+static bool sdio_try_single_copy_rx(uint8_t *frame, uint16_t len, uint16_t offset)
+{
+	const struct esp_payload_header *h = (const struct esp_payload_header *)frame;
+	if (h->if_type != ESP_STA_IF && h->if_type != ESP_AP_IF)
+		return false;
+
+	uint8_t *payload = malloc(len);
+	if (!payload)
+		return false;
+	memcpy(payload, frame + offset, len);
+	/* On queue failure the helper frees payload. The caller may fall back. */
+	return sdio_push_rx_to_queue(h, payload, len, payload,
+			sdio_rx_payload_free) == ESP_OK;
+}
+#endif
 
 #if EH_HOST_PORT_SDIO_HOST_RX_MODE != EH_HOST_PORT_SDIO_HOST_STREAMING_MODE
 /* SDIO packet mode. */
@@ -1325,22 +1357,29 @@ static esp_err_t sdio_push_aggr_to_queue(uint8_t *buf, uint32_t buf_len)
 			return ESP_FAIL;
 		}
 
-		uint8_t *pkt_rxbuff = sdio_buffer_alloc(MEMSET_REQUIRED);
-		if (!pkt_rxbuff) {
-			if (!mempool_oom_logged) {
-				ESP_LOGD(TAG, "mempool OOM start (RX)");
-				mempool_oom_logged = true;
-			}
-			/* skip this sub-frame, keep walking */
-		} else {
-			if (mempool_oom_logged) {
-				ESP_LOGD(TAG, "mempool OOM end");
-				mempool_oom_logged = false;
-			}
-			memcpy(pkt_rxbuff, buf, packet_size);
-			if (sdio_push_pkt_to_queue(pkt_rxbuff, len, offset))
-				ESP_LOGI(TAG, "aggr rx: failed to queue sub-frame");
+#if defined(CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY) && CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY
+		if (sdio_try_single_copy_rx(buf, len, offset)) {
 			subframes++;
+		} else
+#endif
+		{
+			uint8_t *pkt_rxbuff = sdio_buffer_alloc(MEMSET_REQUIRED);
+			if (!pkt_rxbuff) {
+				if (!mempool_oom_logged) {
+					ESP_LOGD(TAG, "mempool OOM start (RX)");
+					mempool_oom_logged = true;
+				}
+				/* skip this sub-frame, keep walking */
+			} else {
+				if (mempool_oom_logged) {
+					ESP_LOGD(TAG, "mempool OOM end");
+					mempool_oom_logged = false;
+				}
+				memcpy(pkt_rxbuff, buf, packet_size);
+				if (sdio_push_pkt_to_queue(pkt_rxbuff, len, offset))
+					ESP_LOGI(TAG, "aggr rx: failed to queue sub-frame");
+				subframes++;
+			}
 		}
 		uint32_t aligned = (packet_size + 3u) & ~3u;
 		if (aligned >= buf_len)
@@ -1434,6 +1473,16 @@ static esp_err_t sdio_streaming_push_data_to_queue(uint8_t * buf, uint32_t buf_l
 			}
 			return ESP_FAIL;
 		}
+#if defined(CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY) && CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY
+		packet_size = (uint32_t)len + offset;
+		if (packet_size > buf_len)
+			return ESP_FAIL;
+		if (sdio_try_single_copy_rx(buf, len, offset)) {
+			buf_len -= packet_size;
+			buf += packet_size;
+			continue;
+		}
+#endif
 		pkt_rxbuff = sdio_buffer_alloc(MEMSET_REQUIRED);
 		if (!pkt_rxbuff) {
 			if (!mempool_oom_logged) {
@@ -1849,27 +1898,47 @@ static void sdio_process_rx_task(void *pvParameters)
 		buf_handle = &buf_handle_l;
 
 		ESP_LOGV(TAG, "bus_rx: iftype:%d", (int)buf_handle->if_type);
-		ESP_HEXLOGV("bus_rx", buf_handle->priv_buffer_handle,
-				buf_handle->payload_len+EH_ESP_PAYLOAD_HEADER_OFFSET, 32);
+#if defined(CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY) && CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY
+		if (buf_handle->free_buf_handle == sdio_rx_payload_free) {
+			ESP_HEXLOGV("bus_rx", buf_handle->payload, buf_handle->payload_len, 32);
+		} else
+#endif
+		{
+			ESP_HEXLOGV("bus_rx", buf_handle->priv_buffer_handle,
+					buf_handle->payload_len+EH_ESP_PAYLOAD_HEADER_OFFSET, 32);
+		}
 
 		if (buf_handle->if_type == ESP_SERIAL_IF) {
 			serial_rx_handler(buf_handle);
 		} else if((buf_handle->if_type == ESP_STA_IF) ||
 				(buf_handle->if_type == ESP_AP_IF)) {
 				if (chan_arr[buf_handle->if_type] && chan_arr[buf_handle->if_type]->rx) {
-					/* TODO: abstract heap_caps_malloc */
-					uint8_t * copy_payload = (uint8_t *)malloc(buf_handle->payload_len);
-					assert(buf_handle->payload_len);
-					assert(buf_handle->payload);
-					if (!copy_payload) {
-						ESP_LOGE(TAG, "bus_rx: payload copy alloc failed len=%u",
-							 (unsigned int)buf_handle->payload_len);
-						EH_HOST_PORT_FREE_PTR_WITH_FUNC(buf_handle->free_buf_handle,
-								buf_handle->priv_buffer_handle);
-						continue;
+					uint8_t *copy_payload;
+#if defined(CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY) && CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY
+					if (buf_handle->free_buf_handle == sdio_rx_payload_free) {
+						copy_payload = buf_handle->payload;
+						/* The callback may free immediately or retain the buffer. */
+						buf_handle->priv_buffer_handle = NULL;
+						buf_handle->free_buf_handle = NULL;
+					} else
+#endif
+					{
+						/* TODO: abstract heap_caps_malloc */
+						copy_payload = malloc(buf_handle->payload_len);
+						assert(buf_handle->payload_len);
+						assert(buf_handle->payload);
+						if (!copy_payload) {
+							ESP_LOGE(TAG, "bus_rx: payload copy alloc failed len=%u",
+								 (unsigned int)buf_handle->payload_len);
+							EH_HOST_PORT_FREE_PTR_WITH_FUNC(buf_handle->free_buf_handle,
+									buf_handle->priv_buffer_handle);
+							continue;
+						}
+						memcpy(copy_payload, buf_handle->payload, buf_handle->payload_len);
+						EH_HOST_PORT_FREE_PTR_WITH_FUNC(buf_handle->free_buf_handle, buf_handle->priv_buffer_handle);
+						buf_handle->priv_buffer_handle = NULL;
+						buf_handle->free_buf_handle = NULL;
 					}
-					memcpy(copy_payload, buf_handle->payload, buf_handle->payload_len);
-					EH_HOST_PORT_FREE_PTR_WITH_FUNC(buf_handle->free_buf_handle, buf_handle->priv_buffer_handle);
 
 #if ESP_PKT_STATS
 				if (buf_handle->if_type == ESP_STA_IF)
