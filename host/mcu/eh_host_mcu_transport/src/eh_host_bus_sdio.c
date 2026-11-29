@@ -836,6 +836,10 @@ static int sdio_tx_credit_ready(uint32_t buf_needed)
  * credit wait + wedge detection. Runtime-selected; the per-packet body of
  * sdio_write_task below stays byte-identical when not negotiated. */
 #define SDIO_AGGR_TX_LATENCY_BYPASS 256
+#if defined(CONFIG_ORTHO_TX_ACK_BATCH) && CONFIG_ORTHO_TX_ACK_BATCH
+#include "eh_ortho_tx_ack.h"
+#define ORTHO_TX_ACK_BATCH_MAX 4
+#endif
 #define SDIO_AGGR_CREDIT_WAIT_BULK_MS 12
 #define SDIO_AGGR_CREDIT_WAIT_CTRL_MS 200
 #define SDIO_AGGR_NO_CREDIT_WEDGE     8
@@ -909,6 +913,9 @@ static void sdio_tx_aggregate_iter(void)
 	uint32_t aggr_len = 0;
 	uint16_t nframes = 0;
 	bool has_ctrl = false, flush_after_pkt = false;
+#if defined(CONFIG_ORTHO_TX_ACK_BATCH) && CONFIG_ORTHO_TX_ACK_BATCH
+	bool ack_batch = false;
+#endif
 	int pkt_prio = -1;
 
 	if (!sdio_tx_aggr_buf) {
@@ -941,6 +948,19 @@ static void sdio_tx_aggregate_iter(void)
 		need = ((uint32_t)bh.payload_len + sizeof(struct esp_payload_header) + 3u) & ~3u;
 		flush_after_pkt = (pkt_prio == PRIO_Q_OTHERS) &&
 			(bh.payload_len <= SDIO_AGGR_TX_LATENCY_BYPASS);
+#if defined(CONFIG_ORTHO_TX_ACK_BATCH) && CONFIG_ORTHO_TX_ACK_BATCH
+		/* Only already queued pure ACKs. No wait, no change to control lanes,
+		 * and never mix a new ACK batch with another kind of aggregate. */
+		bool ack = flush_after_pkt && !bh.flags &&
+			(bh.if_type == ESP_STA_IF || bh.if_type == ESP_AP_IF) &&
+			eh_ortho_tx_is_ipv4_ack(bh.payload, bh.payload_len);
+		if (ack_batch && (!ack || nframes >= ORTHO_TX_ACK_BATCH_MAX))
+			break;
+		if (ack && aggr_len && !ack_batch)
+			break;
+		if (ack)
+			flush_after_pkt = false;
+#endif
 		if (flush_after_pkt && aggr_len)
 			break;
 		if (aggr_len + need > cap)
@@ -955,6 +975,10 @@ static void sdio_tx_aggregate_iter(void)
 			continue;
 		}
 
+#if defined(CONFIG_ORTHO_TX_ACK_BATCH) && CONFIG_ORTHO_TX_ACK_BATCH
+		if (ack)
+			ack_batch = true;
+#endif
 		ctrl = (bh.if_type == ESP_SERIAL_IF || bh.if_type == ESP_HCI_IF);
 		if (ctrl)
 			has_ctrl = true;
@@ -965,6 +989,10 @@ static void sdio_tx_aggregate_iter(void)
 		bh = (interface_buffer_handle_t){0};
 		if (flush_after_pkt)
 			break;
+#if defined(CONFIG_ORTHO_TX_ACK_BATCH) && CONFIG_ORTHO_TX_ACK_BATCH
+		if (ack_batch && nframes >= ORTHO_TX_ACK_BATCH_MAX)
+			break;
+#endif
 	}
 #if EH_HOST_PORT_SDIO_AGGR_TRACE
 	if (nframes > 1)

@@ -28,6 +28,16 @@ if ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO
 		     packet allocations, clocks, wire protocol or Wi-Fi handoff.
 		     The free-space guard is advisory, not a reservation.
 
+	config ORTHO_TX_ACK_BATCH
+		bool "Experimental Ortho SDIO opportunistic TCP ACK batching"
+		depends on IDF_TARGET_ESP32P4 && ESP_HOSTED_HOST_SDIO_RX_STREAMING_MODE
+		default n
+		help
+		  In negotiated SW_AGGR mode, pack up to four already queued
+		  pure IPv4 TCP ACKs in one TX aggregate, without a timer.
+		  Preserve other small-packet bypasses and strict lane priority.
+		  No new buffer allocation or coprocessor protocol changes.
+
 	config ORTHO_RX_DIAGNOSTICS
 		bool "Ortho RX experimental timing and telemetry"
 		depends on IDF_TARGET_ESP32P4
