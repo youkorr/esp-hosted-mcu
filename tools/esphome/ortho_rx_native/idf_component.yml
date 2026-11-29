@@ -1,0 +1,7 @@
+overrides:
+  - espressif/esp_hosted:
+      with:
+        espressif/esp_hosted:
+          git: https://github.com/youkorr/esp-hosted-mcu.git
+          version: 4a8c4161297441dd9e27a3885827f208ed2a5ff0
+      reason: "Controlled A/B test of upstream Ortho RX candidate"

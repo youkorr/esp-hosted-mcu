@@ -1,0 +1,49 @@
+name: Waveshare LVGL independent network benchmark
+on:
+  push:
+    branches: [test-waveshare-lvgl-network]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      image: ghcr.io/esphome/esphome:dev
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [legacy, single_copy, v4]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile exact LVGL benchmark and network service
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > yaml/secrets.yaml <<'EOF'
+          wifi_ssid: compile-only
+          wifi_password: compile-only-password
+          api_encryption_key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+          lan_speedtest_key: "1111111111111111111111111111111111111111111111111111111111111111"
+          EOF
+          if [ "${{ matrix.profile }}" = v4 ]; then
+            FILE=yaml/waveshare-lvgl-ortho-v4.yaml
+          else
+            FILE=yaml/waveshare-lvgl-ortho-rx-ab.yaml
+            if [ "${{ matrix.profile }}" = legacy ]; then
+              sed -i 's/single_copy: true  # A\/B/single_copy: false # A\/B/' "$FILE"
+            fi
+          fi
+          esphome config "$FILE"
+          esphome compile "$FILE"
+          SDK=yaml/.esphome/build/waveshare-ortho-net/sdkconfig.waveshare-ortho-net
+          if [ "${{ matrix.profile }}" = v4 ]; then
+            grep -Fx CONFIG_PORTALL_P4_RX_ENGINE=y "$SDK"
+            grep -Fx CONFIG_ORTHO_TX_ACK_BATCH=y "$SDK"
+          elif [ "${{ matrix.profile }}" = legacy ]; then
+            grep -Fx '# CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY is not set' "$SDK"
+          else
+            grep -Fx CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY=y "$SDK"
+          fi
+          test -s yaml/.esphome/build/waveshare-ortho-net/.pioenvs/waveshare-ortho-net/firmware.elf || find yaml/.esphome/build/waveshare-ortho-net -name firmware.elf -print
