@@ -394,6 +394,19 @@ if ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO
 			bool "Use streaming mode"
 	endchoice
 
+	config ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY
+		bool "Single-copy Wi-Fi RX payloads (experimental)"
+		depends on IDF_TARGET_ESP32P4 && ESP_HOSTED_HOST_SDIO_RX_STREAMING_MODE
+		default n
+		help
+		  Copy eligible STA/AP payloads from streaming or SW_AGGR DMA
+		  staging directly into an independently owned malloc buffer.
+		  Transfer that buffer to the existing Wi-Fi RX callback instead
+		  of allocating and copying a second time. Keep the legacy
+		  path on allocation failure and for non-Wi-Fi frames.
+		  No changes to the co-processor or SDIO wire format.
+		  Enable only after testing memory pressure and throughput.
+
 	config ESP_HOSTED_HOST_SDIO_AGGR_TRACE
 		bool "SDIO SW_AGGR multi-frame trace markers (test/debug only)"
 		default n
