@@ -1,0 +1,40 @@
+name: Ortho RX upstream candidate native IDF
+on:
+  push:
+    branches: [ci/ortho-sdio-single-copy-rx]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        idf: [release-v5.5, release-v6.0]
+        single_copy: ['y', 'n']
+    container: espressif/idf:${{ matrix.idf }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build upstream Wi-Fi iperf example
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "${IDF_PATH}/export.sh"
+          cd examples/wifi/iperf/mcu_host
+          cat > sdkconfig.ortho-ci <<'EOF'
+          CONFIG_ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO=y
+          CONFIG_ESP_HOSTED_HOST_SDIO_RX_STREAMING_MODE=y
+          CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY=${{ matrix.single_copy }}
+          EOF
+          idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32p4;sdkconfig.ortho-ci" set-target esp32p4
+          idf.py build
+          if [ "${{ matrix.single_copy }}" = y ]; then
+            grep -Fx CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY=y sdkconfig
+          else
+            grep -Fx '# CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY is not set' sdkconfig
+          fi
+          grep -Fx CONFIG_ESP_HOSTED_HOST_SDIO_RX_STREAMING_MODE=y sdkconfig
+          grep -Fx CONFIG_ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO=y sdkconfig
+          test -s build/iperf.elf
