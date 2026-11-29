@@ -428,11 +428,11 @@ interval:
                   case 'E': state = "Test incomplet - relancer le client"; break;
                 }
                 lv_label_set_text(id(net_state), state);
-                if (r.rx) lv_label_set_text_fmt(id(net_rx), "%.2f", r.rx / 100.0);
+                if (r.rx) lv_label_set_text_fmt(id(net_rx), "%u.%02u", (unsigned) (r.rx / 100), (unsigned) (r.rx % 100));
                 else lv_label_set_text(id(net_rx), "--");
                 if (r.phase == 'D') {
-                  lv_label_set_text_fmt(id(net_tx), "%.2f", r.tx / 100.0);
-                  lv_label_set_text_fmt(id(net_rtt), "%.2f ms", r.rtt / 100.0);
+                  lv_label_set_text_fmt(id(net_tx), "%u.%02u", (unsigned) (r.tx / 100), (unsigned) (r.tx % 100));
+                  lv_label_set_text_fmt(id(net_rtt), "%u.%02u ms", (unsigned) (r.rtt / 100), (unsigned) (r.rtt % 100));
                 } else {
                   lv_label_set_text(id(net_tx), "--");
                   lv_label_set_text(id(net_rtt), "-- ms");

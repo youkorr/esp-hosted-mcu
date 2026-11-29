@@ -6,6 +6,13 @@ on:
 permissions:
   contents: read
 jobs:
+  wire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify LAN measurement and display result report on loopback
+        run: python3 tools/check_lan_speedtest.py
   compile:
     runs-on: ubuntu-latest
     timeout-minutes: 45
