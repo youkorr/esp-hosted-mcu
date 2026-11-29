@@ -1,7 +1,7 @@
-name: Ortho RX V2 dual-core profile (ESP32-P4)
+name: Ortho RX V3 coalesced wake (ESP32-P4)
 on:
   push:
-    branches: [experimental-ortho-rx-v2]
+    branches: [experimental-ortho-rx-v3]
   workflow_dispatch:
 permissions:
   contents: read
@@ -26,6 +26,8 @@ jobs:
       image: ghcr.io/esphome/esphome:dev
     steps:
       - uses: actions/checkout@v4
+      - name: Model queue wake interleavings
+        run: python3 tools/esphome/ortho_rx/test_wake_model.py
       - name: Compile minimal P4 hosted configuration with ESP-IDF 6.1.1
         shell: bash
         run: |
@@ -82,6 +84,7 @@ jobs:
             cmp "$FILE" "$BUILD/managed_components/espressif__esp_hosted/$FILE"
           done
           grep -Fx 'CONFIG_PORTALL_P4_SDIO_AFFINITY=${{ matrix.affinity_value }}' "$BUILD/sdkconfig.ortho-rx-diag-ci"
+          grep -Fx 'CONFIG_ORTHO_RX_COALESCED_WAKE=y' "$BUILD/sdkconfig.ortho-rx-diag-ci"
           grep -Fx 'CONFIG_PORTALL_P4_RX_SRAM=${{ matrix.memory_value }}' "$BUILD/sdkconfig.ortho-rx-diag-ci"
           grep -Fx 'CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS=${{ matrix.slots }}' "$BUILD/sdkconfig.ortho-rx-diag-ci"
           if [ '${{ matrix.engine }}' = y ]; then

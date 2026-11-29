@@ -15,6 +15,9 @@ namespace ortho_rx {
 class OrthoRx : public PollingComponent {
  public:
   void dump_config() override {
+#if defined(CONFIG_ORTHO_RX_COALESCED_WAKE) && CONFIG_ORTHO_RX_COALESCED_WAKE
+    ESP_LOGCONFIG("ortho_rx", "Ortho RX V3: coalesced consumer wake enabled");
+#endif
 #if defined(CONFIG_ORTHO_RX_DIAGNOSTICS) && CONFIG_ORTHO_RX_DIAGNOSTICS
     ESP_LOGCONFIG("ortho_rx", "Ortho RX diagnostics (native ESPHome)");
 #endif
