@@ -1,15 +1,13 @@
 # Waveshare 7B — LVGL + independent TCP test
 
-Based on [the existing Waveshare benchmark](https://github.com/youkorr/ppa-alternative-/blob/b7cffca05b3d56db7b34f9db0c6e4fa04de2f061/yaml/waveshare-pr23332-benchmark.yaml). The display, rotation, graphics engine and benchmark widgets are held constant. PSRAM is required and hosted PSRAM enabled in all variants, with high-performance networking, 40 MHz SDIO and both LDO rails from the camera test. No touchscreen is required (the original benchmark has none). Trigger the existing LVGL bench button in HA for a second workload.
+One dashboard, no Portall, no cloud, no page change during LVGL bench. Both YAML files keep the same graphics configuration. GT911 uses the existing board I2C pins GPIO7/8, default address 0x5D; physical touch operation is not yet verified. HA buttons provide a second control path.
 
-1. Use `waveshare-lvgl-ortho-rx-ab.yaml` with single_copy false, then true. The same driver revision is used in both builds; this isolates the proposed RX path, not a stock binary comparison.
-2. Optionally use `waveshare-lvgl-ortho-v4.yaml` to evaluate the entire V4 profile separately.
-3. Keep the C6 firmware, AP, board position, graphics state and host unchanged. Clean build between profiles.
-4. Add `lan_speedtest_key` to secrets.yaml (64 hexadecimal digits; reuse your existing key if appropriate). No Portall add-on is required. On Unraid or another LAN machine with Python 3 run `python3 lan_speedtest.py IP_DU_WAVESHARE --runs 3`; enter the same key when prompted. TCP port 5201 must be reachable locally, not exposed to the Internet.
-5. Compare the median RX/TX, individual runs, request RTT, RSSI and internal heap at idle and during the 60s LVGL bench. RTT includes service response. This test uses PST1, not iPerf; the results are not directly interchangeable with Espressif iPerf numbers.
+## Setup
+- Add wifi_ssid, wifi_password, api_encryption_key, lan_speedtest_key (64 hex) and lan_speedtest_url to secrets.yaml.
+- Example: lan_speedtest_url: "http://192.168.1.158:5202/start" (replace with the actual LAN machine's address).
+- On that LAN machine run `python3 lan_speedtest.py --serve`; enter the same key. Leave the process running while testing. Port 5202 accepts authenticated start requests; port 5201 on the panel transfers data. Do not expose these ports to the Internet.
+- Press "Lancer Speedtest" on the Waveshare or the matching HA button. A short HTTP request starts the peer; measurements run independently. RX/TX/RTT appear automatically on the same dashboard. If the peer is unavailable, the screen reports an error.
+- Alternatively run `python3 lan_speedtest.py IP_WAVESHARE --runs 3` directly from the LAN machine as before.
 
-The LAN test service is derived from the previously tested MIT-licensed PST1 component; no Portall component is loaded. The new YAML and integration require compilation and hardware validation.
-
-## Affichage LVGL
-
-The network page opens on boot. Run the **updated** Python client; it sends validated RX, TX and RTT back to the panel after both measurements. The screen shows RX as soon as the panel has measured it and displays TX/RTT only after the verified client report. The last individual run is shown on-screen; the Python terminal also prints the medians. A separate HA button opens the original graphics benchmark, and "Afficher le test reseau" returns to the network page. No touch controller is added. Use identical screen state in A/B runs. The speed test still starts from Unraid; there is no add-on or external internet test.
+## Benchmark
+Use the A/B YAML with single_copy false then true; full V4 is the separate YAML. Clean build between profiles. Keep C6 firmware, radio conditions, host, graphics state and workload identical. "LVGL bench" redraws the SAME active network page for 60 s; its displayed FPS is a theoretical render-rate estimate from ms/frame, not measured display cadence. The network numbers are measured TCP payload throughput. Do not compare this new graphical workload directly with the former cards page. No direct equivalence to Espressif iperf. Run the network test independently first, then during LVGL stress. All tests require a LAN peer; the panel cannot measure its own Wi-Fi throughput alone.

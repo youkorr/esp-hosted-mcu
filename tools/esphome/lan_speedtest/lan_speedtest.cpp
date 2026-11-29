@@ -32,9 +32,26 @@ void SpeedTest::dump_config() {
 Result SpeedTest::result() {
   std::lock_guard<std::mutex> lock(result_mutex_);
   auto snapshot = result_;
-  if ((snapshot.phase == 'r' || snapshot.phase == 'W') &&
-      micros_now() - changed_at_ > 15 * SECOND) snapshot.phase = 'E';
+  if ((snapshot.phase == 'Q' || snapshot.phase == 'r' || snapshot.phase == 'W') &&
+      micros_now() - changed_at_ > 20 * SECOND) {
+    result_.phase = 'E';
+    snapshot = result_;
+  }
   return snapshot;
+}
+bool SpeedTest::request_test() {
+  std::lock_guard<std::mutex> lock(result_mutex_);
+  const char phase = result_.phase;
+  if (phase == 'R' || phase == 'T' ||
+      ((phase == 'Q' || phase == 'r' || phase == 'W') &&
+       micros_now() - changed_at_ <= 20 * SECOND)) return false;
+  result_ = {'Q'};
+  changed_at_ = micros_now();
+  return true;
+}
+void SpeedTest::request_failed() {
+  std::lock_guard<std::mutex> lock(result_mutex_);
+  if (result_.phase == 'Q') result_.phase = 'E';
 }
 void SpeedTest::observe(void *arg, Result event) {
   auto *self = static_cast<SpeedTest *>(arg);

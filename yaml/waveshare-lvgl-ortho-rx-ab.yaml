@@ -2,7 +2,7 @@
 # No Portall application, server, audio, or JPEG streaming.
 # A/B: compile with single_copy false, then true. Clean build each time.
 # Use the same C6 firmware, network and LVGL workload in both tests.
-# Secrets: wifi_ssid, wifi_password, api_encryption_key, lan_speedtest_key (64 hex).
+# Secrets: wifi_ssid, wifi_password, api_encryption_key, lan_speedtest_key (64 hex), lan_speedtest_url.
 lvgl_ortho:
   id: ortho
   rotation: 180          # the 7B turned over (ESPHome's degrees)
@@ -42,6 +42,31 @@ lan_speedtest:
 network:
   enable_high_performance: true
 
+http_request:
+  timeout: 3s
+  verify_ssl: false
+  follow_redirects: false
+
+script:
+  - id: start_network_bench
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: return id(lan_bench).request_test();
+          then:
+            - http_request.post:
+                url: !secret lan_speedtest_url
+                request_headers:
+                  X-Speedtest-Key: !secret lan_speedtest_key
+                on_response:
+                  then:
+                    - lambda: |-
+                        if (response->status_code != 202) id(lan_bench).request_failed();
+                on_error:
+                  then:
+                    - lambda: id(lan_bench).request_failed();
+
 logger:
   level: INFO
 
@@ -72,25 +97,30 @@ lvgl_bench:
     name: "LVGL ms per frame"
   max_fps:
     name: "LVGL max fps"
+    on_value:
+      - lvgl.label.update:
+          id: net_fps
+          text:
+            format: "%.1f FPS"
+            args: [x]
 
 button:
   - platform: template
     name: "LVGL bench"
     on_press:
-      - lvgl.page.show: test_page
       - lvgl_bench.run: 60s
   - platform: template
-    name: "Afficher le test reseau"
+    name: "Lancer le test reseau"
     on_press:
-      - lvgl.page.show: network_page
+      - script.execute: start_network_bench
 
-# An ordinary interface: text, rounded cards with borders and shadows, a
-# gradient, an arc, a bar, a slider and a switch -- what a dashboard is made
-# of. lvgl_bench.run redraws all of it on every refresh.
+# One screen for both network tests and whole-screen LVGL benchmark.
 lvgl:
   # rotation: 180        # mode lvgl only, with the lvgl_ortho: block above commented out
   displays:
     - panel
+  touchscreens:
+    - panel_touch
   buffer_size: 100%
   color_depth: 16
   byte_order: little_endian
@@ -205,118 +235,39 @@ lvgl:
                   text: "--"
                   text_font: montserrat_24
                   text_color: 0xFFFFFF
-        - label:
+        - button:
             x: 36
-            y: 534
-            text: "LAN TCP 5201  |  SDIO 40 MHz  |  Sans Portall"
-            text_font: montserrat_20
-            text_color: 0xB8C4D9
-    - id: test_page
-      bg_color: 0x0B1220
-      bg_grad_color: 0x23345A
-      bg_grad_dir: VER
-      pad_all: 16
-      layout:
-        type: FLEX
-        flex_flow: ROW_WRAP
-        flex_align_main: SPACE_EVENLY
-        flex_align_track: CENTER
-        pad_row: 16
-        pad_column: 16
-      widgets:
+            y: 524
+            width: 320
+            height: 60
+            bg_color: 0x245C91
+            on_click:
+              - script.execute: start_network_bench
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "Lancer Speedtest"
+                  text_font: montserrat_20
+        - button:
+            x: 380
+            y: 524
+            width: 300
+            height: 60
+            bg_color: 0x34475C
+            on_click:
+              - lvgl_bench.run: 60s
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "LVGL bench"
+                  text_font: montserrat_20
         - label:
-            width: 100%
-            text: "LVGL test -- Waveshare 7B"
-            text_color: 0xFFFFFF
+            id: net_fps
+            x: 716
+            y: 540
+            text: "-- FPS"
             text_font: montserrat_28
-        - obj:
-            styles: card
-            width: 30%
-            height: 34%
-            widgets:
-              - label:
-                  align: TOP_LEFT
-                  text: "Salon"
-                  text_color: 0xDDE6F5
-                  text_font: montserrat_20
-              - arc:
-                  align: CENTER
-                  width: 60%
-                  height: 75%
-                  value: 65
-                  arc_color: 0x334155
-                  indicator:
-                    arc_color: 0xF59E0B
-              - label:
-                  align: CENTER
-                  text: "21.5 °C"
-                  text_color: 0xFFFFFF
-        - obj:
-            styles: card
-            width: 30%
-            height: 34%
-            widgets:
-              - label:
-                  align: TOP_LEFT
-                  text: "Lumiere"
-                  text_color: 0xDDE6F5
-                  text_font: montserrat_20
-              - switch:
-                  align: CENTER
-                  state:
-                    checked: true
-              - slider:
-                  align: BOTTOM_MID
-                  width: 85%
-                  value: 40
-        - obj:
-            styles: card
-            width: 30%
-            height: 34%
-            widgets:
-              - label:
-                  align: TOP_LEFT
-                  text: "Batterie"
-                  text_color: 0xDDE6F5
-                  text_font: montserrat_20
-              - bar:
-                  align: CENTER
-                  width: 85%
-                  height: 18%
-                  value: 72
-              - label:
-                  align: BOTTOM_MID
-                  text: "72 %, 1.4 kW"
-                  text_color: 0xFFFFFF
-        - button:
-            styles: card
-            width: 22%
-            height: 16%
-            widgets:
-              - label:
-                  align: CENTER
-                  text: "Scene soir"
-        - button:
-            styles: card
-            width: 22%
-            height: 16%
-            widgets:
-              - label:
-                  align: CENTER
-                  text: "Volets"
-        - button:
-            styles: card
-            width: 22%
-            height: 16%
-            widgets:
-              - label:
-                  align: CENTER
-                  text: "Musique"
-        - label:
-            width: 100%
-            text: "Le texte compte aussi : beaucoup de petites lettres, sur un fond en degrade, comme un vrai tableau de bord."
             text_color: 0xB8C4D9
-            long_mode: WRAP
 
 # ---- The board: Waveshare ESP32-P4-WIFI6-Touch-LCD-7B ----------------------
 # As in youkorr/esphome_esp-video yaml/ws-wired-portall.yaml, which runs on
@@ -356,6 +307,19 @@ esp_ldo:
     channel: 3
   - voltage: 2.5V
     channel: 4
+
+i2c:
+  - id: touch_bus
+    sda: GPIO7
+    scl: GPIO8
+    frequency: 400kHz
+
+touchscreen:
+  - platform: gt911
+    id: panel_touch
+    i2c_id: touch_bus
+    display: panel
+    update_interval: 50ms
 
 display:
   - platform: mipi_dsi
@@ -420,12 +384,13 @@ interval:
                 last = r;
                 const char *state = "En attente du test depuis Unraid";
                 switch (r.phase) {
+                  case 'Q': state = "Demande envoyee au serveur LAN..."; break;
                   case 'R': state = "Reception TCP en cours..."; break;
                   case 'r': state = "RX mesure - attente TX"; break;
                   case 'T': state = "Emission TCP en cours..."; break;
                   case 'W': state = "Verification des resultats..."; break;
                   case 'D': state = "Test termine - resultats verifies"; break;
-                  case 'E': state = "Test incomplet - relancer le client"; break;
+                  case 'E': state = "Echec - verifier serveur LAN, IP et cle"; break;
                 }
                 lv_label_set_text(id(net_state), state);
                 if (r.rx) lv_label_set_text_fmt(id(net_rx), "%u.%02u", (unsigned) (r.rx / 100), (unsigned) (r.rx % 100));

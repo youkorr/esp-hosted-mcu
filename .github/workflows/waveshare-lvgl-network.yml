@@ -32,6 +32,7 @@ jobs:
           wifi_ssid: compile-only
           wifi_password: compile-only-password
           lan_speedtest_key: "1111111111111111111111111111111111111111111111111111111111111111"
+          lan_speedtest_url: "http://192.0.2.1:5202/start"
           EOF
           python3 -c 'import secrets,base64; print("api_encryption_key: " + base64.b64encode(secrets.token_bytes(32)).decode())' >> yaml/secrets.yaml
           if [ "${{ matrix.profile }}" = v4 ]; then
