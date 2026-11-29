@@ -28,6 +28,15 @@ if ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO
 		     packet allocations, clocks, wire protocol or Wi-Fi handoff.
 		     The free-space guard is advisory, not a reservation.
 
+	config ORTHO_RX_COALESCED_WAKE
+		bool "Experimental Ortho RX coalesced consumer wake"
+		depends on IDF_TARGET_ESP32P4 && ESP_HOSTED_HOST_SDIO_RX_STREAMING_MODE
+		default n
+		help
+		  Use a binary wake and drain priority queues until empty.
+		  Preserve packet ownership, queue capacity and priority policy.
+		  Default off; does not change the SDIO wire protocol.
+
 	config ORTHO_RX_DIAGNOSTICS
 		bool "Ortho RX experimental timing and telemetry"
 		depends on IDF_TARGET_ESP32P4

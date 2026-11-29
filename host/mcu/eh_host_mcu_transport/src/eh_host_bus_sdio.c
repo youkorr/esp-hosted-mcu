@@ -326,6 +326,11 @@ static eh_host_port_queue_t *to_slave_queue[MAX_PRIORITY_QUEUES];
 static eh_host_port_sem_t   *sem_to_slave_queue;
 static eh_host_port_queue_t *from_slave_queue[MAX_PRIORITY_QUEUES];
 static eh_host_port_sem_t   *sem_from_slave_queue;
+#if defined(CONFIG_ORTHO_RX_COALESCED_WAKE) && CONFIG_ORTHO_RX_COALESCED_WAKE
+/* Queue contents are authoritative. The flag only suppresses redundant
+ * wakeups while the consumer is active; it never counts packets. */
+static _Atomic bool ortho_rx_active;
+#endif
 
 static uint32_t sdio_tx_buf_count = 0;
 static uint32_t sdio_rx_byte_count = 0;
@@ -1351,7 +1356,14 @@ static esp_err_t sdio_push_rx_to_queue(const struct esp_payload_header *h,
 		release(owner);
 		return ESP_FAIL;
 	}
+#if defined(CONFIG_ORTHO_RX_COALESCED_WAKE) && CONFIG_ORTHO_RX_COALESCED_WAKE
+	/* Publish first. The consumer may already have removed this packet;
+	 * a late binary wake is harmless. Never defer a wake past queue_send. */
+	if (!atomic_exchange(&ortho_rx_active, true))
+		eh_host_port_sem_post(sem_from_slave_queue);
+#else
 	eh_host_port_sem_post(sem_from_slave_queue);
+#endif
 	return ESP_OK;
 }
 
@@ -2093,6 +2105,16 @@ static void sdio_read_task(void *pvParameters)
 		}
 }
 
+#if defined(CONFIG_ORTHO_RX_COALESCED_WAKE) && CONFIG_ORTHO_RX_COALESCED_WAKE
+static bool ortho_rx_dequeue(interface_buffer_handle_t *out)
+{
+	/* Same priority and FIFO policy as the original consumer. */
+	return !eh_host_port_queue_receive(from_slave_queue[PRIO_Q_SERIAL], out, 0) ||
+	       !eh_host_port_queue_receive(from_slave_queue[PRIO_Q_BT], out, 0) ||
+	       !eh_host_port_queue_receive(from_slave_queue[PRIO_Q_OTHERS], out, 0);
+}
+#endif
+
 static void sdio_process_rx_task(void *pvParameters)
 {
 	interface_buffer_handle_t buf_handle_l = {0};
@@ -2117,6 +2139,20 @@ static void sdio_process_rx_task(void *pvParameters)
 	ESP_LOGI(TAG, "Starting SDIO process rx task");
 
 	while (s_running) {
+#if defined(CONFIG_ORTHO_RX_COALESCED_WAKE) && CONFIG_ORTHO_RX_COALESCED_WAKE
+		if (!ortho_rx_dequeue(&buf_handle_l)) {
+			/* Arm before checking again: a producer that saw active=true
+			 * before this store may not post, but its packet is visible
+			 * in the second scan. A later producer posts a binary wake. */
+			atomic_store(&ortho_rx_active, false);
+			if (!ortho_rx_dequeue(&buf_handle_l)) {
+				if (s_running)
+					eh_host_port_sem_wait_ms(sem_from_slave_queue, EH_HOST_PORT_WAIT_FOREVER);
+				continue;
+			}
+			atomic_store(&ortho_rx_active, true);
+		}
+#else
 		eh_host_port_sem_wait_ms(sem_from_slave_queue, EH_HOST_PORT_WAIT_FOREVER);
 		if (!s_running) {
 			break;
@@ -2128,6 +2164,7 @@ static void sdio_process_rx_task(void *pvParameters)
 					ESP_LOGD(TAG, "No element in any queue found");
 					continue;
 				}
+#endif
 
 		buf_handle = &buf_handle_l;
 
@@ -2422,8 +2459,13 @@ static void *bus_init_internal(void)
 	assert(sem_to_slave_queue);
 	eh_host_port_sem_try_wait(sem_to_slave_queue);
 
+#if defined(CONFIG_ORTHO_RX_COALESCED_WAKE) && CONFIG_ORTHO_RX_COALESCED_WAKE
+	atomic_store(&ortho_rx_active, false);
+	sem_from_slave_queue = eh_host_port_sem_create();
+#else
 	sem_from_slave_queue = eh_host_port_sem_create_counting(
 	    (uint32_t)rx_queue_size * MAX_PRIORITY_QUEUES);
+#endif
 	assert(sem_from_slave_queue);
 	eh_host_port_sem_try_wait(sem_from_slave_queue);
 
