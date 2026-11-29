@@ -95,8 +95,20 @@ def measure(host, port, key):
                 or first is None or last <= first):
             raise OSError("Incomplete upload measurement")
         tx = round(got * 8 / (last - first) / 1e6, 2)
-    return {"rx": rx, "tx": tx, "rtt": round(statistics.median(samples), 2),
-            "rx_bytes": sent, "tx_bytes": got}
+    result = {"rx": rx, "tx": tx, "rtt": round(statistics.median(samples), 2),
+              "rx_bytes": sent, "tx_bytes": got}
+    # Report only after BOTH directions passed the byte-count checks.
+    # A separate small authenticated request cannot affect measured throughput.
+    return result
+
+
+def report_to_panel(host, port, key, result):
+    sock, _ = connect(host, port, key, "S")
+    with sock:
+        values = [round(result[name] * 100) for name in ("rx", "tx", "rtt")]
+        sock.sendall((" ".join(map(str, values)) + "\n").encode("ascii"))
+        if read_line(sock) != b"DONE\n":
+            raise OSError("Panel did not accept benchmark results")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -112,6 +124,7 @@ if __name__ == "__main__":
         result = measure(args.host, args.port, key)
         results.append(result)
         print(json.dumps({"run": n+1, **result}), flush=True)
+        report_to_panel(args.host, args.port, key, result)
         if n+1 < args.runs:
             time.sleep(2)
     print(json.dumps({"median": {k: round(statistics.median(r[k] for r in results), 2)

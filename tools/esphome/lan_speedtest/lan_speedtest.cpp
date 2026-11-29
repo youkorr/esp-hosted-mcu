@@ -29,6 +29,23 @@ void SpeedTest::loop() {
 void SpeedTest::dump_config() {
   ESP_LOGCONFIG(TAG, "LAN speedtest: TCP %u (authenticated, opt-in)", port_);
 }
+Result SpeedTest::result() {
+  std::lock_guard<std::mutex> lock(result_mutex_);
+  auto snapshot = result_;
+  if ((snapshot.phase == 'r' || snapshot.phase == 'W') &&
+      micros_now() - changed_at_ > 15 * SECOND) snapshot.phase = 'E';
+  return snapshot;
+}
+void SpeedTest::observe(void *arg, Result event) {
+  auto *self = static_cast<SpeedTest *>(arg);
+  std::lock_guard<std::mutex> lock(self->result_mutex_);
+  if (event.phase == 'R' || event.phase == 'D') self->result_ = event;
+  else {
+    self->result_.phase = event.phase;
+    if (event.phase == 'r') self->result_.rx = event.rx;
+  }
+  self->changed_at_ = micros_now();
+}
 void SpeedTest::task(void *arg) {
   static_cast<SpeedTest *>(arg)->serve();
   vTaskDelete(nullptr);
@@ -52,7 +69,7 @@ void SpeedTest::serve() {
           auto *buffer = static_cast<char *>(heap_caps_malloc(CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
           if (!buffer) buffer = static_cast<char *>(heap_caps_malloc(CHUNK, MALLOC_CAP_8BIT));
           if (buffer) {
-            serve_client(client, key_.c_str(), buffer);
+            serve_client(client, key_.c_str(), buffer, observe, this);
             heap_caps_free(buffer);
           }
           shutdown(client, SHUT_RDWR);

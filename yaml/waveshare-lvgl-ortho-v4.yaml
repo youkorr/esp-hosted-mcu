@@ -47,6 +47,7 @@ ortho_rx:
   diagnostics: false
 
 lan_speedtest:
+  id: lan_bench
   port: 5201
   key: !secret lan_speedtest_key
 
@@ -88,7 +89,12 @@ button:
   - platform: template
     name: "LVGL bench"
     on_press:
+      - lvgl.page.show: test_page
       - lvgl_bench.run: 60s
+  - platform: template
+    name: "Afficher le test reseau"
+    on_press:
+      - lvgl.page.show: network_page
 
 # An ordinary interface: text, rounded cards with borders and shadows, a
 # gradient, an arc, a bar, a slider and a switch -- what a dashboard is made
@@ -112,6 +118,111 @@ lvgl:
       shadow_offset_y: 6
       pad_all: 12
   pages:
+    - id: network_page
+      bg_color: 0x0B1220
+      pad_all: 0
+      widgets:
+        - label:
+            x: 36
+            y: 24
+            text: "ORTHO SDIO V4  |  TEST RESEAU"
+            text_font: montserrat_32
+            text_color: 0xFFFFFF
+        - label:
+            id: net_state
+            x: 36
+            y: 78
+            text: "En attente du test depuis Unraid"
+            text_font: montserrat_20
+            text_color: 0xB8C4D9
+        - obj:
+            styles: card
+            x: 36
+            y: 136
+            width: 456
+            height: 208
+            widgets:
+              - label:
+                  align: TOP_LEFT
+                  text: "RX - Reception P4"
+                  text_font: montserrat_24
+                  text_color: 0x8ACFFF
+              - label:
+                  id: net_rx
+                  align: CENTER
+                  text: "--"
+                  text_font: montserrat_48
+                  text_color: 0xFFFFFF
+              - label:
+                  align: BOTTOM_MID
+                  text: "Mbit/s"
+                  text_font: montserrat_20
+                  text_color: 0xB8C4D9
+        - obj:
+            styles: card
+            x: 532
+            y: 136
+            width: 456
+            height: 208
+            widgets:
+              - label:
+                  align: TOP_LEFT
+                  text: "TX - Emission P4"
+                  text_font: montserrat_24
+                  text_color: 0x8ACFFF
+              - label:
+                  id: net_tx
+                  align: CENTER
+                  text: "--"
+                  text_font: montserrat_48
+                  text_color: 0xFFFFFF
+              - label:
+                  align: BOTTOM_MID
+                  text: "Mbit/s"
+                  text_font: montserrat_20
+                  text_color: 0xB8C4D9
+        - obj:
+            styles: card
+            x: 36
+            y: 384
+            width: 456
+            height: 112
+            widgets:
+              - label:
+                  align: TOP_LEFT
+                  text: "Latence TCP"
+                  text_font: montserrat_20
+                  text_color: 0xB8C4D9
+              - label:
+                  id: net_rtt
+                  align: BOTTOM_LEFT
+                  text: "-- ms"
+                  text_font: montserrat_28
+                  text_color: 0xFFFFFF
+        - obj:
+            styles: card
+            x: 532
+            y: 384
+            width: 456
+            height: 112
+            widgets:
+              - label:
+                  align: TOP_LEFT
+                  text: "Wi-Fi / adresse IP"
+                  text_font: montserrat_20
+                  text_color: 0xB8C4D9
+              - label:
+                  id: net_ip
+                  align: BOTTOM_LEFT
+                  text: "--"
+                  text_font: montserrat_24
+                  text_color: 0xFFFFFF
+        - label:
+            x: 36
+            y: 534
+            text: "LAN TCP 5201  |  SDIO 40 MHz  |  Sans Portall"
+            text_font: montserrat_20
+            text_color: 0xB8C4D9
     - id: test_page
       bg_color: 0x0B1220
       bg_grad_color: 0x23345A
@@ -297,3 +408,44 @@ text_sensor:
   - platform: wifi_info
     ip_address:
       name: "IP address"
+      on_value:
+        - lvgl.label.update:
+            id: net_ip
+            text: !lambda return x;
+
+# Only the ESPHome main loop may update LVGL. Update changed values at 1 Hz,
+# and only on the visible network page; never redraw the hidden bench page.
+interval:
+  - interval: 1s
+    then:
+      - if:
+          condition:
+            lvgl.page.is_showing: network_page
+          then:
+            - lambda: |-
+                const auto r = id(lan_bench).result();
+                static esphome::lan_speedtest::Result last{};
+                static bool first = true;
+                if (!first && last.phase == r.phase && last.rx == r.rx &&
+                    last.tx == r.tx && last.rtt == r.rtt) return;
+                first = false;
+                last = r;
+                const char *state = "En attente du test depuis Unraid";
+                switch (r.phase) {
+                  case 'R': state = "Reception TCP en cours..."; break;
+                  case 'r': state = "RX mesure - attente TX"; break;
+                  case 'T': state = "Emission TCP en cours..."; break;
+                  case 'W': state = "Verification des resultats..."; break;
+                  case 'D': state = "Test termine - resultats verifies"; break;
+                  case 'E': state = "Test incomplet - relancer le client"; break;
+                }
+                lv_label_set_text(id(net_state), state);
+                if (r.rx) lv_label_set_text_fmt(id(net_rx), "%.2f", r.rx / 100.0);
+                else lv_label_set_text(id(net_rx), "--");
+                if (r.phase == 'D') {
+                  lv_label_set_text_fmt(id(net_tx), "%.2f", r.tx / 100.0);
+                  lv_label_set_text_fmt(id(net_rtt), "%.2f ms", r.rtt / 100.0);
+                } else {
+                  lv_label_set_text(id(net_tx), "--");
+                  lv_label_set_text(id(net_rtt), "-- ms");
+                }

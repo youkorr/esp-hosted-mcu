@@ -26,7 +26,38 @@ inline bool send_all(int fd, const char *data, size_t len, int64_t until) {
   }
   return len == 0;
 }
-inline void serve_client(int fd, const char *key, char *buffer) {
+// Report values use centi-Mbit/s and centi-ms. Never call LVGL here.
+struct Result {
+  char phase{'I'};
+  uint32_t rx{0}, tx{0}, rtt{0};
+};
+using Observer = void (*)(void *, Result);
+inline bool read_result(int fd, Result &result) {
+  char line[40];
+  size_t len = 0;
+  const auto end = micros_now() + 3 * SECOND;
+  while (len < sizeof(line) && micros_now() < end) {
+    if (recv(fd, line + len, 1, 0) != 1) return false;
+    if (line[len++] == '\n') break;
+  }
+  if (!len || line[len - 1] != '\n') return false;
+  uint32_t values[3]{};
+  size_t pos = 0;
+  for (unsigned i = 0; i < 3; ++i) {
+    unsigned digits = 0;
+    while (pos < len && line[pos] >= '0' && line[pos] <= '9') {
+      if (++digits > 8) return false;
+      values[i] = values[i] * 10 + uint32_t(line[pos++] - '0');
+    }
+    if (!digits || pos >= len || line[pos++] != (i == 2 ? '\n' : ' ')) return false;
+  }
+  if (pos != len || !values[0] || !values[1] ||
+      values[0] > 10000000 || values[1] > 10000000 || values[2] > 300000) return false;
+  result = {'D', values[0], values[1], values[2]};
+  return true;
+}
+inline void serve_client(int fd, const char *key, char *buffer,
+                         Observer observer = nullptr, void *ctx = nullptr) {
   timeval timeout{2, 0};
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
@@ -43,9 +74,24 @@ inline void serve_client(int fd, const char *key, char *buffer) {
   unsigned diff = 0;
   for (size_t i = 0; i < 64; i++) diff |= uint8_t(header[5+i]) ^ uint8_t(key[i]);
   const char op = header[70];
-  if (diff || (op != 'P' && op != 'R' && op != 'T')) return;
+  if (diff || (op != 'P' && op != 'R' && op != 'T' && op != 'S')) return;
   if (!send_all(fd, "OK\n", 3, micros_now() + SECOND)) return;
   if (op == 'P') return;
+  if (op == 'S') {
+    Result report;
+    if (!read_result(fd, report)) return;
+    if (observer) observer(ctx, report);
+    send_all(fd, "DONE\n", 5, micros_now() + SECOND);
+    return;
+  }
+  if (observer) observer(ctx, {op});
+  // All early returns after a valid transfer starts mark it failed.
+  struct TransferGuard {
+    Observer observer;
+    void *ctx;
+    bool complete{false};
+    ~TransferGuard() { if (!complete && observer) observer(ctx, {'E'}); }
+  } guard{observer, ctx};
   uint64_t bytes = 0;
   const auto start = micros_now();
   int64_t first = 0, last = 0;
@@ -66,8 +112,11 @@ inline void serve_client(int fd, const char *key, char *buffer) {
     char result[80];
     int len = snprintf(result, sizeof(result), "RX %llu %lld\n",
                        (unsigned long long)bytes, (long long)(last - first));
-    if (len > 0 && size_t(len) < sizeof(result))
-      send_all(fd, result, len, micros_now() + SECOND);
+    if (len <= 0 || size_t(len) >= sizeof(result) ||
+        !send_all(fd, result, len, micros_now() + SECOND)) return;
+    guard.complete = true;
+    const auto centi = uint32_t((bytes * 800ULL + uint64_t(last - first) / 2) / uint64_t(last - first));
+    if (observer) observer(ctx, {'r', centi, 0, 0});
   } else {
     // No data from the application, no compression or JPEG work.
     memset(buffer, 0xA5, CHUNK);
@@ -82,7 +131,9 @@ inline void serve_client(int fd, const char *key, char *buffer) {
     // a socket timeout after a partial stream. No payload byte equals 'E'.
     char footer[24];
     const int len = snprintf(footer, sizeof(footer), "END %016llx\n", (unsigned long long)bytes);
-    if (len == 21) send_all(fd, footer, len, micros_now() + SECOND);
+    if (len != 21 || !send_all(fd, footer, len, micros_now() + SECOND)) return;
+    guard.complete = true;
+    if (observer) observer(ctx, {'W'});
   }
 }
 }  // namespace esphome::lan_speedtest

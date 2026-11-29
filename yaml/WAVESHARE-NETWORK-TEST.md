@@ -9,3 +9,7 @@ Based on [the existing Waveshare benchmark](https://github.com/youkorr/ppa-alter
 5. Compare the median RX/TX, individual runs, request RTT, RSSI and internal heap at idle and during the 60s LVGL bench. RTT includes service response. This test uses PST1, not iPerf; the results are not directly interchangeable with Espressif iPerf numbers.
 
 The LAN test service is derived from the previously tested MIT-licensed PST1 component; no Portall component is loaded. The new YAML and integration require compilation and hardware validation.
+
+## Affichage LVGL
+
+The network page opens on boot. Run the **updated** Python client; it sends validated RX, TX and RTT back to the panel after both measurements. The screen shows RX as soon as the panel has measured it and displays TX/RTT only after the verified client report. The last individual run is shown on-screen; the Python terminal also prints the medians. A separate HA button opens the original graphics benchmark, and "Afficher le test reseau" returns to the network page. No touch controller is added. Use identical screen state in A/B runs. The speed test still starts from Unraid; there is no add-on or external internet test.

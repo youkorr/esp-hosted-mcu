@@ -1,6 +1,8 @@
 #pragma once
 #include "esphome/core/component.h"
 #include <string>
+#include <mutex>
+#include "protocol.h"
 
 namespace esphome::lan_speedtest {
 class SpeedTest : public Component {
@@ -10,9 +12,14 @@ class SpeedTest : public Component {
   void loop() override;
   float get_setup_priority() const override { return setup_priority::LATE; }
   void dump_config() override;
+  Result result();
  protected:
   static void task(void *arg);
   void serve();
+  static void observe(void *arg, Result result);
+  std::mutex result_mutex_;
+  Result result_{};
+  int64_t changed_at_{0};
   bool started_{false};
   uint16_t port_{5201};
   std::string key_;
