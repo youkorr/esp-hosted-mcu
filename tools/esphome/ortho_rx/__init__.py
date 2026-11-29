@@ -27,9 +27,9 @@ CONFIG_SCHEMA = cv.All(
     cv.Schema({
         cv.GenerateID(): cv.declare_id(OrthoRx),
         cv.Optional("single_copy", default=True): cv.boolean,
-        cv.Optional("affinity", default="core0"): cv.one_of(*AFFINITY, lower=True),
+        cv.Optional("affinity", default="split"): cv.one_of(*AFFINITY, lower=True),
         cv.Optional("memory", default="sram_preferred"): cv.one_of(*MEMORY, lower=True),
-        cv.Optional("staging_slots", default=2): cv.int_range(min=1, max=8),
+        cv.Optional("staging_slots", default=3): cv.int_range(min=1, max=8),
         cv.Optional("diagnostics", default=False): cv.boolean,
     }).extend(cv.polling_component_schema("10s")),
     esp32.only_on_variant(supported="ESP32P4"),

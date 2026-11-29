@@ -1,7 +1,7 @@
-name: Ortho RX external component (ESP32-P4)
+name: Ortho RX V2 dual-core profile (ESP32-P4)
 on:
   push:
-    branches: [experimental-ortho-rx-external]
+    branches: [experimental-ortho-rx-v2]
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,30 +11,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - engine: 'n'
-            enabled: 'false'
-            affinity: scheduler
-            affinity_value: 0
-            memory: existing
-            memory_value: 0
-            slots: 2
-            diagnostics: 'false'
-          - engine: 'y'
-            enabled: 'true'
-            affinity: core0
-            affinity_value: 1
-            memory: sram_preferred
-            memory_value: 1
-            slots: 2
-            diagnostics: 'false'
           - engine: 'y'
             enabled: 'true'
             affinity: split
             affinity_value: 2
-            memory: existing
-            memory_value: 0
-            slots: 4
-            diagnostics: 'true'
+            memory: sram_preferred
+            memory_value: 1
+            slots: 3
+            diagnostics: 'false'
     name: P4 RX engine ${{ matrix.engine }} slots ${{ matrix.slots }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -66,12 +50,7 @@ jobs:
                 type: local
                 path: ../tools/esphome
               components: [ortho_rx]
-          ortho_rx:
-            single_copy: ENABLED_TO_TEST
-            affinity: AFFINITY_TO_TEST
-            memory: MEMORY_TO_TEST
-            staging_slots: SLOTS_TO_TEST
-            diagnostics: DIAG_TO_TEST
+          ortho_rx: {}
           logger:
             level: DEBUG
           psram:
@@ -94,7 +73,6 @@ jobs:
             d3_pin: GPIO17
             use_psram: true
           YAML
-          sed -i -e 's/ENABLED_TO_TEST/${{ matrix.enabled }}/' -e 's/AFFINITY_TO_TEST/${{ matrix.affinity }}/' -e 's/MEMORY_TO_TEST/${{ matrix.memory }}/' -e 's/DIAG_TO_TEST/${{ matrix.diagnostics }}/' -e 's/SLOTS_TO_TEST/${{ matrix.slots }}/' ci-p4/ortho-rx.yaml
           esphome compile ci-p4/ortho-rx.yaml
           BUILD=ci-p4/.esphome/build/ortho-rx-diag-ci
           DRIVER=host/mcu/eh_host_mcu_transport/src/eh_host_bus_sdio.c
