@@ -24,9 +24,9 @@ jobs:
           cat > yaml/secrets.yaml <<'EOF'
           wifi_ssid: compile-only
           wifi_password: compile-only-password
-          api_encryption_key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
           lan_speedtest_key: "1111111111111111111111111111111111111111111111111111111111111111"
           EOF
+          python3 -c 'import secrets,base64; print("api_encryption_key: " + base64.b64encode(secrets.token_bytes(32)).decode())' >> yaml/secrets.yaml
           if [ "${{ matrix.profile }}" = v4 ]; then
             FILE=yaml/waveshare-lvgl-ortho-v4.yaml
           else
@@ -46,4 +46,6 @@ jobs:
           else
             grep -Fx CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY=y "$SDK"
           fi
-          test -s yaml/.esphome/build/waveshare-ortho-net/.pioenvs/waveshare-ortho-net/firmware.elf || find yaml/.esphome/build/waveshare-ortho-net -name firmware.elf -print
+          ELF=$(find yaml/.esphome/build/waveshare-ortho-net -name firmware.elf -print -quit)
+          test -n "$ELF"
+          test -s "$ELF"
