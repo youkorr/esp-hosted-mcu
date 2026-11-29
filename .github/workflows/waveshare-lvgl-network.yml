@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [legacy, single_copy, v4]
+        profile: [legacy, single_copy, v4, v4_lvgl_standard]
     steps:
       - uses: actions/checkout@v4
       - name: Compile exact LVGL benchmark and network service
@@ -37,6 +37,8 @@ jobs:
           python3 -c 'import secrets,base64; print("api_encryption_key: " + base64.b64encode(secrets.token_bytes(32)).decode())' >> yaml/secrets.yaml
           if [ "${{ matrix.profile }}" = v4 ]; then
             FILE=yaml/waveshare-lvgl-ortho-v4.yaml
+          elif [ "${{ matrix.profile }}" = v4_lvgl_standard ]; then
+            FILE=yaml/waveshare-lvgl-standard-ortho-v4.yaml
           else
             FILE=yaml/waveshare-lvgl-ortho-rx-ab.yaml
             if [ "${{ matrix.profile }}" = legacy ]; then
@@ -46,9 +48,16 @@ jobs:
           esphome config "$FILE"
           esphome compile "$FILE"
           SDK=yaml/.esphome/build/waveshare-ortho-net/sdkconfig.waveshare-ortho-net
-          if [ "${{ matrix.profile }}" = v4 ]; then
+          if [[ "${{ matrix.profile }}" == v4* ]]; then
             grep -Fx CONFIG_PORTALL_P4_RX_ENGINE=y "$SDK"
             grep -Fx CONFIG_ORTHO_TX_ACK_BATCH=y "$SDK"
+            grep -Fx CONFIG_PORTALL_P4_SDIO_AFFINITY=2 "$SDK"
+            grep -Fx CONFIG_PORTALL_P4_RX_SRAM=1 "$SDK"
+            grep -Fx CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS=3 "$SDK"
+            if [ "${{ matrix.profile }}" = v4_lvgl_standard ]; then
+              test ! -d yaml/.esphome/build/waveshare-ortho-net/src/esphome/components/lvgl_ortho
+              ! grep -q '^#define USE_LVGL_ORTHO' yaml/.esphome/build/waveshare-ortho-net/src/esphome/core/defines.h
+            fi
           elif [ "${{ matrix.profile }}" = legacy ]; then
             grep -Fx '# CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY is not set' "$SDK"
           else
