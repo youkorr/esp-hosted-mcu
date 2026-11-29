@@ -2,6 +2,7 @@
 """Independent LAN TCP client, same PST1 measurement as the existing benchmark."""
 import argparse
 import getpass
+from contextlib import contextmanager
 import hmac
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,14 +33,24 @@ def read_line(sock, limit=128):
     raise OSError("Invalid or incomplete speedtest response")
 
 
+@contextmanager
+def stage(name):
+    try:
+        yield
+    except OSError as exc:
+        raise OSError(f"{name}: {exc}") from exc
+
+
 def connect(host, port, key, op):
-    sock = socket.create_connection((host, port), timeout=3)
+    with stage(f"TCP {op}: connexion {host}:{port}"):
+        sock = socket.create_connection((host, port), timeout=3)
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         start = time.perf_counter()
-        sock.sendall(f"PST1 {key} {op}\n".encode("ascii"))
-        if read_line(sock) != b"OK\n":
-            raise OSError("Speedtest authentication failed")
+        with stage(f"TCP {op}: authentification / attente OK"):
+            sock.sendall(f"PST1 {key} {op}\n".encode("ascii"))
+            if read_line(sock) != b"OK\n":
+                raise OSError("Speedtest authentication failed")
         return sock, (time.perf_counter() - start) * 1000
     except BaseException:
         sock.close()
@@ -48,10 +59,11 @@ def connect(host, port, key, op):
 
 def measure(host, port, key):
     samples = []
-    for _ in range(5):
-        sock, ms = connect(host, port, key, "P")
-        sock.close()
-        samples.append(ms)
+    for n in range(5):
+        with stage(f"Latence {n+1}/5"):
+            sock, ms = connect(host, port, key, "P")
+            sock.close()
+            samples.append(ms)
     sock, _ = connect(host, port, key, "R")
     with sock:
         sent = 0
@@ -59,10 +71,14 @@ def measure(host, port, key):
         while sent < LIMIT and time.monotonic() < end:
             sock.settimeout(2)
             block = BLOCK[:min(len(BLOCK), LIMIT - sent)]
-            sock.sendall(block)
+            try:
+                sock.sendall(block)
+            except OSError as exc:
+                raise OSError(f"RX: envoi bloque apres {sent} octets confirmes par sendall: {exc}") from exc
             sent += len(block)
-        sock.shutdown(socket.SHUT_WR)
-        match = re.fullmatch(rb"RX ([0-9]+) ([0-9]+)\n", read_line(sock))
+        with stage(f"RX: attente du bilan du P4 ({sent} octets envoyes)"):
+            sock.shutdown(socket.SHUT_WR)
+            match = re.fullmatch(rb"RX ([0-9]+) ([0-9]+)\n", read_line(sock))
         if not match:
             raise OSError("Panel did not acknowledge the received bytes")
         got, elapsed = map(int, match.groups())
@@ -77,7 +93,10 @@ def measure(host, port, key):
         end = time.monotonic() + 9
         while time.monotonic() < end:
             sock.settimeout(2)
-            chunk = sock.recv(65536)
+            try:
+                chunk = sock.recv(65536)
+            except OSError as exc:
+                raise OSError(f"TX: reception bloquee apres {got} octets: {exc}") from exc
             if not chunk:
                 break
             now = time.perf_counter()
@@ -119,9 +138,12 @@ def serve_peer(bind, control_port, panel_port, key):
 
     def run(host):
         try:
+            print(f"Test TCP vers {host}:{panel_port} - latence, RX, TX", flush=True)
             result = measure(host, panel_port, key)
-            report_to_panel(host, panel_port, key, result)
             print(json.dumps({"panel": host, **result}), flush=True)
+            with stage("Affichage LVGL: transmission des resultats"):
+                report_to_panel(host, panel_port, key, result)
+            print("Resultats transmis a la Waveshare", flush=True)
         except (OSError, ValueError) as exc:
             print(f"Test failed for {host}: {exc}", flush=True)
         finally:
@@ -165,6 +187,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", nargs="?")
     parser.add_argument("--serve", action="store_true", help="Accept start requests from the panel")
+    parser.add_argument("--probe", action="store_true", help="Check the panel TCP listener and authentication only")
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument("--control-port", type=int, default=5202)
     parser.add_argument("--port", type=int, default=5201)
@@ -178,6 +201,14 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if not args.host:
         parser.error("Specify a panel IP or --serve")
+    if args.probe:
+        try:
+            sock, ms = connect(args.host, args.port, key, "P")
+            sock.close()
+            print(f"TCP {args.host}:{args.port}: OK, cle acceptee, RTT {ms:.2f} ms")
+        except OSError as exc:
+            parser.exit(1, f"Probe failed: {exc}\n")
+        raise SystemExit(0)
     results = []
     for n in range(args.runs):
         result = measure(args.host, args.port, key)
