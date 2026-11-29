@@ -15,6 +15,9 @@ namespace ortho_rx {
 class OrthoRx : public PollingComponent {
  public:
   void dump_config() override {
+#if defined(CONFIG_ORTHO_TX_ACK_BATCH) && CONFIG_ORTHO_TX_ACK_BATCH
+    ESP_LOGCONFIG("ortho_rx", "Ortho SDIO V4: opportunistic IPv4 ACK batching enabled");
+#endif
 #if defined(CONFIG_ORTHO_RX_DIAGNOSTICS) && CONFIG_ORTHO_RX_DIAGNOSTICS
     ESP_LOGCONFIG("ortho_rx", "Ortho RX diagnostics (native ESPHome)");
 #endif

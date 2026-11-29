@@ -1,7 +1,7 @@
-name: Ortho RX V2 dual-core profile (ESP32-P4)
+name: Ortho SDIO V4 RX/TX candidate (ESP32-P4)
 on:
   push:
-    branches: [experimental-ortho-rx-v2]
+    branches: [experimental-ortho-sdio-v4]
   workflow_dispatch:
 permissions:
   contents: read
@@ -26,6 +26,11 @@ jobs:
       image: ghcr.io/esphome/esphome:dev
     steps:
       - uses: actions/checkout@v4
+      - name: Test native ACK classifier
+        shell: bash
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Ihost/mcu/eh_host_mcu_transport/src tools/esphome/ortho_rx/test_ack.c -o /tmp/ortho_ack_test
+          /tmp/ortho_ack_test
       - name: Compile minimal P4 hosted configuration with ESP-IDF 6.1.1
         shell: bash
         run: |
@@ -78,10 +83,11 @@ jobs:
           DRIVER=host/mcu/eh_host_mcu_transport/src/eh_host_bus_sdio.c
           cat "$BUILD/components/ortho_rx/idf_component.yml"
           cat "$BUILD/dependencies.lock"
-          for FILE in "$DRIVER" port/os/include/eh_host_port_task.h port/os/idf/src/eh_host_port_task.c host/mcu/eh_host_mcu_transport/Kconfig.host.sdio; do
+          for FILE in "$DRIVER" host/mcu/eh_host_mcu_transport/src/eh_ortho_tx_ack.h port/os/include/eh_host_port_task.h port/os/idf/src/eh_host_port_task.c host/mcu/eh_host_mcu_transport/Kconfig.host.sdio; do
             cmp "$FILE" "$BUILD/managed_components/espressif__esp_hosted/$FILE"
           done
           grep -Fx 'CONFIG_PORTALL_P4_SDIO_AFFINITY=${{ matrix.affinity_value }}' "$BUILD/sdkconfig.ortho-rx-diag-ci"
+          grep -Fx 'CONFIG_ORTHO_TX_ACK_BATCH=y' "$BUILD/sdkconfig.ortho-rx-diag-ci"
           grep -Fx 'CONFIG_PORTALL_P4_RX_SRAM=${{ matrix.memory_value }}' "$BUILD/sdkconfig.ortho-rx-diag-ci"
           grep -Fx 'CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS=${{ matrix.slots }}' "$BUILD/sdkconfig.ortho-rx-diag-ci"
           if [ '${{ matrix.engine }}' = y ]; then

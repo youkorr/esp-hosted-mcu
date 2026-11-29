@@ -1,4 +1,4 @@
-# Ortho RX V2 — experimental dual-core ESP32-P4 SDIO host profile
+# Ortho SDIO V4 — experimental RX/TX candidate
 
 Independent of Portall, LVGL, display controllers, audio and games. The same
 host driver can serve any application using ESP-Hosted Wi-Fi over SDIO on a
@@ -17,7 +17,7 @@ external_components:
   - source:
       type: git
       url: https://github.com/youkorr/esp-hosted-mcu.git
-      ref: experimental-ortho-rx-v2
+      ref: experimental-ortho-sdio-v4
       path: tools/esphome
     components: [ortho_rx]
     refresh: 0s
@@ -27,6 +27,7 @@ ortho_rx:
   affinity: split
   memory: sram_preferred
   staging_slots: 3
+  tx_ack_batch: true
   diagnostics: false
   update_interval: 10s
 ```
@@ -41,6 +42,7 @@ dependency, not a second Wi-Fi driver. Streaming RX is selected automatically.
 | affinity | scheduler / core0 / split | unpinned / all SDIO workers on core 0 / read-write core 0, drain-Wi-Fi core 1 |
 | memory | existing / sram_preferred | existing allocator / prefer internal DMA RAM, fallback if needed |
 | staging_slots | 1–8 | reusable SDIO staging slots; 3 in V2 (experimental) |
+| tx_ack_batch | true / false | batch up to four already queued pure IPv4 TCP ACKs in negotiated SW_AGGR; no timer |
 | diagnostics | true / false | compile in experimental timing, counters and periodic logs (default false) |
 | update_interval | time | snapshot interval, default 10s |
 
@@ -54,11 +56,16 @@ SRAM preference is not a guarantee; check sram_mask.
 V2 selects the existing split-affinity pipeline and three reusable staging slots.
 Core 0 runs SDIO read/write; core 1 runs drain and Wi-Fi handoff. The third
 slot allows two published batches while reserving one slot for the producer.
-This is a profile change only: the pinned driver, ownership, copy path and
-queue semantics are unchanged. SRAM is preferred, not guaranteed; the extra
-slot costs one negotiated staging allocation. V2 needs hardware validation.
-For rollback, use experimental-ortho-rx-external, affinity: core0 and
-staging_slots: 2, then clean/rebuild. No TCP, JPEG, graphics, application priorities, bus speed
+V4 preserves V2 RX, affinity and staging unchanged. Only the SW_AGGR TX
+packing policy is changed: up to four consecutive pure IPv4 TCP ACKs already
+queued may share a transaction. No wait timer, no new memory pool or DMA
+allocation; other small packets keep the latency bypass. The existing lane
+priority is checked for each next frame; a control arrival ends an ACK batch
+at the next peek. An in-progress transfer cannot be preempted. IPv6, VLAN,
+fragmented frames and ACKs with data or other TCP flags retain the old path.
+The native option defaults off. SRAM remains a preference, not a guarantee.
+For rollback, use experimental-ortho-rx-v2 with split affinity and 3 slots,
+remove tx_ack_batch, then clean/rebuild. No TCP, JPEG, graphics, application priorities, bus speed
 or C6 firmware changes are made by this component.
 
 Remove portall_hosted_override and its manual SDK options before using this
@@ -72,7 +79,7 @@ original dependency configuration.
 The underlying driver can already be used without ESPHome. Pin the
 espressif/esp_hosted dependency to Git repository
 https://github.com/youkorr/esp-hosted-mcu.git at
-2893e61beaaed4bc44ddfeb5c3f8855d175f437a (use a project-local dependency
+980a8b3f699a628d94532bae22e3cf1ae87e4277 (use a project-local dependency
 override if another component requests the registry version).
 Use an existing ESP-Hosted SDIO streaming example/configuration and set:
 
@@ -82,6 +89,7 @@ CONFIG_PORTALL_P4_RX_ENGINE=y
 CONFIG_PORTALL_P4_SDIO_AFFINITY=2
 CONFIG_PORTALL_P4_RX_SRAM=1
 CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS=3
+CONFIG_ORTHO_TX_ACK_BATCH=y
 # CONFIG_ORTHO_RX_DIAGNOSTICS is not set
 ```
 
@@ -91,9 +99,9 @@ must be compiled and validated in the target application.
 
 ## Testing
 
-V2 CI compiles the minimal ESPHome Wi-Fi configuration without Portall or LVGL,
+V4 CI compiles the minimal ESPHome Wi-Fi configuration without Portall or LVGL,
 using the component defaults (split affinity, three SRAM-preferred slots,
-single-copy on, diagnostics off).
+single-copy and TX ACK batching on, diagnostics off).
 It checks the selected SDK options, pinned driver files and presence or absence of ELF diagnostics.
 Compilation is not hardware validation. For hardware tests compare the same
 workload, TCP/UDP throughput, memory pressure, latency and error counters.
@@ -105,11 +113,15 @@ See [driver diagnostics](../../portall-p4-diag/README.md) for counter semantics.
 
 ## Single hardware acceptance run
 
-Use the same Guition firmware configuration as the baseline except for Ortho RX
-V2 (keep Portall, Bluetooth and wake word enabled). Clean build, verify boot,
+Use the same Guition firmware configuration as the baseline except for Ortho SDIO
+V4 (keep Portall, Bluetooth and wake word enabled). Clean build, verify boot,
 run the LAN TCP speedtest from Unraid with display traffic idle, then play the
 usual video and check audio, Bluetooth, wake-word detection, network recovery
 and available internal RAM. Compare with the existing Unraid baseline
-(32.66 Mbit/s mean RX, 33.54 peak; 14.95 mean TX). One run is an initial
-acceptance check, not proof of a stable performance gain. No new driver
-algorithm or zero-copy claim is made in this profile.
+(32.66 Mbit/s mean RX, 33.54 peak; 14.95 mean TX). One run is an initial acceptance check, not proof of stable performance gain.
+Compare V2 logs (44.78 FPS mean, 52.9 peak), keeping video, quality and rate
+settings recorded. The model assumes a shared bus, hypothetical costs and
+credit return times. In 319 scenarios matching 31–35 Mbit/s, only 102 reached
+42 Mbit/s with ACK batching; a radio-limited link cannot be fixed by this
+change. No guaranteed FPS increase. The classifier tests cover truncated,
+fragmented and non-ACK frames, not physical Wi-Fi or SDIO timing.
