@@ -11,3 +11,7 @@ One dashboard, no Portall, no cloud, no page change during LVGL bench. Both YAML
 
 ## Benchmark
 Use the A/B YAML with single_copy false then true; full V4 is the separate YAML. Clean build between profiles. Keep C6 firmware, radio conditions, host, graphics state and workload identical. "LVGL bench" redraws the SAME active network page for 60 s; its displayed FPS is a theoretical render-rate estimate from ms/frame, not measured display cadence. The network numbers are measured TCP payload throughput. Do not compare this new graphical workload directly with the former cards page. No direct equivalence to Espressif iperf. Run the network test independently first, then during LVGL stress. All tests require a LAN peer; the panel cannot measure its own Wi-Fi throughput alone.
+
+## Diagnostic SRAM / watchdog
+
+No camera is configured. Both YAMLs set camera_ram: 0 instead of reserving 80 KiB of dedicated camera staging SRAM. Keep the same two-core rendering and native DSI path to avoid changing several hardware variables at once. The V4 profile temporarily enables RX diagnostics every 2 s. The LAN service logs SRAM/DMA free, minimum and largest blocks and worker stack watermark at phase transitions, not inside the hot packet loop. These diagnostics may modestly affect measurements; disable them for final throughput comparisons. CI ELF artifacts describe CI builds only; decode hardware crashes with the exact ELF from the user's local ESPHome compilation. A memory-pressure hypothesis is not proof of the watchdog cause. Keep WDT enabled.

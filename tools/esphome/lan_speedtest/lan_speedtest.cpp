@@ -55,13 +55,24 @@ void SpeedTest::request_failed() {
 }
 void SpeedTest::observe(void *arg, Result event) {
   auto *self = static_cast<SpeedTest *>(arg);
-  std::lock_guard<std::mutex> lock(self->result_mutex_);
-  if (event.phase == 'R' || event.phase == 'D') self->result_ = event;
-  else {
-    self->result_.phase = event.phase;
-    if (event.phase == 'r') self->result_.rx = event.rx;
+  {
+    std::lock_guard<std::mutex> lock(self->result_mutex_);
+    if (event.phase == 'R' || event.phase == 'D') self->result_ = event;
+    else {
+      self->result_.phase = event.phase;
+      if (event.phase == 'r') self->result_.rx = event.rx;
+    }
+    self->changed_at_ = micros_now();
   }
-  self->changed_at_ = micros_now();
+  const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  const uint32_t dma = caps | MALLOC_CAP_DMA;
+  ESP_LOGI(TAG, "phase=%c rx=%u.%02u tx=%u.%02u SRAM=%u min=%u largest=%u DMA=%u DMA_largest=%u stack_min=%u",
+           event.phase, (unsigned) (event.rx / 100), (unsigned) (event.rx % 100),
+           (unsigned) (event.tx / 100), (unsigned) (event.tx % 100),
+           (unsigned) heap_caps_get_free_size(caps), (unsigned) heap_caps_get_minimum_free_size(caps),
+           (unsigned) heap_caps_get_largest_free_block(caps),
+           (unsigned) heap_caps_get_free_size(dma), (unsigned) heap_caps_get_largest_free_block(dma),
+           (unsigned) uxTaskGetStackHighWaterMark(nullptr));
 }
 void SpeedTest::task(void *arg) {
   static_cast<SpeedTest *>(arg)->serve();
@@ -79,6 +90,7 @@ void SpeedTest::serve() {
       address.sin_addr.s_addr = htonl(INADDR_ANY);
       if (bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0 &&
           listen(listener, 1) == 0) {
+        ESP_LOGI(TAG, "TCP listener ready on %u", port_);
         for (;;) {
           int client = accept(listener, nullptr, nullptr);
           if (client < 0) break;
@@ -88,6 +100,8 @@ void SpeedTest::serve() {
           if (buffer) {
             serve_client(client, key_.c_str(), buffer, observe, this);
             heap_caps_free(buffer);
+          } else {
+            ESP_LOGE(TAG, "Cannot allocate LAN test buffer (%u bytes)", (unsigned) CHUNK);
           }
           shutdown(client, SHUT_RDWR);
           close(client);

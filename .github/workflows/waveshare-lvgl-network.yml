@@ -57,3 +57,11 @@ jobs:
           ELF=$(find yaml/.esphome/build/waveshare-ortho-net -name firmware.elf -print -quit)
           test -n "$ELF"
           test -s "$ELF"
+          # Keep symbols for decoding a crash in this CI build.
+          mkdir -p "$GITHUB_WORKSPACE/ci-symbols"
+          cp "$ELF" "$GITHUB_WORKSPACE/ci-symbols/firmware.elf"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: waveshare-elf-${{ matrix.profile }}
+          path: ci-symbols/firmware.elf
+          retention-days: 7

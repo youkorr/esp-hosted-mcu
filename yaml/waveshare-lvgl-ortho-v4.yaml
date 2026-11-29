@@ -8,6 +8,7 @@ lvgl_ortho:
   rotation: 180          # the 7B turned over (ESPHome's degrees)
   ppa: true              # false: mode ortho_cpu
   cores: 2
+  camera_ram: 0          # No camera in this benchmark; release the default 80 KiB SRAM reservation
   native_dsi: true
 # -------------------------------------------------------------------------
 
@@ -44,7 +45,8 @@ ortho_rx:
   memory: sram_preferred
   staging_slots: 3
   tx_ack_batch: true
-  diagnostics: false
+  diagnostics: true
+  update_interval: 2s
 
 lan_speedtest:
   id: lan_bench
@@ -359,7 +361,7 @@ sensor:
     name: "Internal heap free"
     unit_of_measurement: KiB
     accuracy_decimals: 1
-    update_interval: 30s
+    update_interval: 5s
     lambda: return heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024.0f;
   - platform: template
     name: "Internal heap largest block"
