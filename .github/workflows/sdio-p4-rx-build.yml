@@ -33,12 +33,17 @@ jobs:
     timeout-minutes: 60
     container: espressif/idf:${{ matrix.idf }}
     steps:
+      # The tree must be in a directory named esp_hosted, with its
+      # submodules: tools/cmake/eh_checkout_check.cmake refuses otherwise.
       - uses: actions/checkout@v4
+        with:
+          path: esp_hosted
+          submodules: recursive
       - name: Build
         shell: bash
         run: |
           . "$IDF_PATH/export.sh" >/dev/null
-          cd examples/wifi/iperf/mcu_host
+          cd esp_hosted/examples/wifi/iperf/mcu_host
           echo 'CONFIG_ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO=y' > ci.defaults
           case '${{ matrix.profile }}' in
             all) cat >> ci.defaults <<'EOF'
