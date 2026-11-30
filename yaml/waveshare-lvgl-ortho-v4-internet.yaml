@@ -1,0 +1,408 @@
+# Native P4 HTTPS Internet benchmark; no LAN peer, key or trigger server.
+# Full experimental Ortho SDIO V4; compare to the isolated PR separately.
+# Waveshare 7B 1024x600, known LVGL benchmark from ppa-alternative-
+# No Portall application, server, audio, or JPEG streaming.
+# Use the same C6 firmware, network and LVGL workload in both tests.
+# Secrets: wifi_ssid, wifi_password, api_encryption_key.
+
+lvgl_ortho:
+  id: ortho
+  rotation: 180          # the 7B turned over (ESPHome's degrees)
+  ppa: true              # false: mode ortho_cpu
+  cores: 2
+  camera_ram: 0          # No camera in this benchmark; release the default 80 KiB SRAM reservation
+  native_dsi: true
+# -------------------------------------------------------------------------
+
+esphome:
+  name: waveshare-ortho-net
+  friendly_name: Waveshare LVGL Network Test
+
+external_components:
+  - source: github://youkorr/esphome@f01f9cf96095cc9e259e0e0cb7a8f214f3c0d866
+    components: [mipi_dsi]
+    refresh: 0s
+  - source: github://youkorr/ppa-alternative-@b7cffca05b3d56db7b34f9db0c6e4fa04de2f061
+    components: [lvgl_ortho, lvgl_bench]
+    refresh: 0s
+
+  - source:
+      type: git
+      url: https://github.com/youkorr/esp-hosted-mcu.git
+      ref: test-waveshare-lvgl-network
+      path: tools/esphome
+    components: [lan_speedtest]
+    refresh: 0s
+  - source:
+      type: git
+      url: https://github.com/youkorr/esp-hosted-mcu.git
+      ref: 81c12a0e4bfa9dc22e7b4379a8cbaa2bb333db0c
+      path: tools/esphome
+    components: [ortho_rx]
+    refresh: 0s
+
+ortho_rx:
+  single_copy: true
+  affinity: split
+  memory: sram_preferred
+  staging_slots: 3
+  tx_ack_batch: true
+  diagnostics: true
+  update_interval: 2s
+
+lan_speedtest:
+  id: lan_bench
+  mode: internet
+  endpoint: "https://speed.cloudflare.com"
+  download_bytes: 20000000
+  upload_bytes: 12000000
+
+network:
+  enable_high_performance: true
+
+script:
+  - id: start_network_bench
+    mode: single
+    then:
+      - lambda: id(lan_bench).run_test();
+
+logger:
+  level: INFO
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  power_save_mode: none
+  post_connect_roaming: false
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+
+# Set the wall clock for TLS certificate validity checks.
+time:
+  - platform: sntp
+    id: speedtest_clock
+
+light:
+  - platform: monochromatic
+    id: backlight
+    name: "Backlight"
+    output: backlight_pwm
+    restore_mode: ALWAYS_ON
+
+# The figures, in Home Assistant and in the log:
+#   [I][lvgl_bench]: ... ms each, worst ... ms -> at most ... fps
+lvgl_bench:
+  ms_per_frame:
+    name: "LVGL ms per frame"
+  max_fps:
+    name: "LVGL max fps"
+    on_value:
+      - lvgl.label.update:
+          id: net_fps
+          text:
+            format: "%.1f FPS"
+            args: [x]
+
+button:
+  - platform: template
+    name: "LVGL bench"
+    on_press:
+      - lvgl_bench.run: 60s
+  - platform: template
+    name: "Lancer le test reseau"
+    on_press:
+      - script.execute: start_network_bench
+
+# One screen for both network tests and whole-screen LVGL benchmark.
+lvgl:
+  # rotation: 180        # mode lvgl only, with the lvgl_ortho: block above commented out
+  displays:
+    - panel
+  touchscreens:
+    - panel_touch
+  buffer_size: 100%
+  color_depth: 16
+  byte_order: little_endian
+  style_definitions:
+    - id: card
+      bg_color: 0x1E2633
+      border_color: 0x3A4A63
+      border_width: 2
+      radius: 16
+      shadow_color: 0x000000
+      shadow_width: 24
+      shadow_opa: 60%
+      shadow_offset_y: 6
+      pad_all: 12
+  pages:
+    - id: network_page
+      bg_color: 0x0B1220
+      pad_all: 0
+      widgets:
+        - label:
+            x: 36
+            y: 24
+            text: "ORTHO SDIO V4  |  INTERNET"
+            text_font: montserrat_32
+            text_color: 0xFFFFFF
+        - label:
+            id: net_state
+            x: 36
+            y: 78
+            text: "Pret - appuyer sur Speedtest"
+            text_font: montserrat_20
+            text_color: 0xB8C4D9
+        - obj:
+            styles: card
+            x: 36
+            y: 136
+            width: 456
+            height: 208
+            widgets:
+              - label:
+                  align: TOP_LEFT
+                  text: "RX - Reception P4"
+                  text_font: montserrat_24
+                  text_color: 0x8ACFFF
+              - label:
+                  id: net_rx
+                  align: CENTER
+                  text: "--"
+                  text_font: montserrat_48
+                  text_color: 0xFFFFFF
+              - label:
+                  align: BOTTOM_MID
+                  text: "Mbit/s"
+                  text_font: montserrat_20
+                  text_color: 0xB8C4D9
+        - obj:
+            styles: card
+            x: 532
+            y: 136
+            width: 456
+            height: 208
+            widgets:
+              - label:
+                  align: TOP_LEFT
+                  text: "TX - Emission P4"
+                  text_font: montserrat_24
+                  text_color: 0x8ACFFF
+              - label:
+                  id: net_tx
+                  align: CENTER
+                  text: "--"
+                  text_font: montserrat_48
+                  text_color: 0xFFFFFF
+              - label:
+                  align: BOTTOM_MID
+                  text: "Mbit/s"
+                  text_font: montserrat_20
+                  text_color: 0xB8C4D9
+        - obj:
+            styles: card
+            x: 36
+            y: 384
+            width: 456
+            height: 112
+            widgets:
+              - label:
+                  align: TOP_LEFT
+                  text: "Latence HTTPS"
+                  text_font: montserrat_20
+                  text_color: 0xB8C4D9
+              - label:
+                  id: net_rtt
+                  align: BOTTOM_LEFT
+                  text: "-- ms"
+                  text_font: montserrat_28
+                  text_color: 0xFFFFFF
+        - obj:
+            styles: card
+            x: 532
+            y: 384
+            width: 456
+            height: 112
+            widgets:
+              - label:
+                  align: TOP_LEFT
+                  text: "Wi-Fi / adresse IP"
+                  text_font: montserrat_20
+                  text_color: 0xB8C4D9
+              - label:
+                  id: net_ip
+                  align: BOTTOM_LEFT
+                  text: "--"
+                  text_font: montserrat_24
+                  text_color: 0xFFFFFF
+        - button:
+            x: 36
+            y: 524
+            width: 320
+            height: 60
+            bg_color: 0x245C91
+            on_click:
+              - script.execute: start_network_bench
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "Lancer Speedtest"
+                  text_font: montserrat_20
+        - button:
+            x: 380
+            y: 524
+            width: 300
+            height: 60
+            bg_color: 0x34475C
+            on_click:
+              - lvgl_bench.run: 60s
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "LVGL bench"
+                  text_font: montserrat_20
+        - label:
+            id: net_fps
+            x: 716
+            y: 540
+            text: "-- FPS"
+            text_font: montserrat_28
+            text_color: 0xB8C4D9
+
+# ---- The board: Waveshare ESP32-P4-WIFI6-Touch-LCD-7B ----------------------
+# As in youkorr/esphome_esp-video yaml/ws-wired-portall.yaml, which runs on
+# this board.
+esp32:
+  variant: esp32p4
+  board: esp32-p4-evboard
+  flash_size: 32MB
+  cpu_frequency: 360MHz
+  framework:
+    type: esp-idf
+    version: 6.1.1
+    advanced:
+      enable_idf_experimental_features: true
+      compiler_optimization: PERF
+
+psram:
+  mode: hex
+  speed: 200MHz
+  ignore_not_found: false
+
+esp32_hosted:
+  variant: esp32c6
+  clk_pin: GPIO18
+  cmd_pin: GPIO19
+  d0_pin: GPIO14
+  d1_pin: GPIO15
+  d2_pin: GPIO16
+  d3_pin: GPIO17
+  reset_pin: GPIO54
+  use_psram: true
+  sdio_frequency: 40MHz
+  slot: 1
+
+esp_ldo:
+  - voltage: 2.5V
+    channel: 3
+  - voltage: 2.5V
+    channel: 4
+
+i2c:
+  - id: touch_bus
+    sda: GPIO7
+    scl: GPIO8
+    frequency: 400kHz
+
+touchscreen:
+  - platform: gt911
+    id: panel_touch
+    i2c_id: touch_bus
+    display: panel
+    update_interval: 50ms
+
+display:
+  - platform: mipi_dsi
+    id: panel
+    # Its reset pin (33), timings and EK79007 init are in the model. The
+    # model cannot mirror the panel (no_transform), so a turn of 180 is
+    # lvgl_ortho's or lvgl's, never the panel's own.
+    model: WAVESHARE-ESP32-P4-WIFI6-TOUCH-LCD-7B
+    pixel_mode: 16
+    color_depth: 16
+    framebuffers: 3
+
+output:
+  - platform: ledc
+    id: backlight_pwm
+    pin: GPIO32
+    frequency: 1000Hz
+    inverted: true
+
+sensor:
+  - platform: wifi_signal
+    name: "Wi-Fi RSSI"
+    update_interval: 30s
+  - platform: template
+    name: "Internal heap free"
+    unit_of_measurement: KiB
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: return heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024.0f;
+  - platform: template
+    name: "Internal heap largest block"
+    unit_of_measurement: KiB
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: return heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024.0f;
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: "IP address"
+      on_value:
+        - lvgl.label.update:
+            id: net_ip
+            text: !lambda return x;
+
+# Only the ESPHome main loop may update LVGL. Update changed values at 1 Hz,
+# and only on the visible network page; never redraw the hidden bench page.
+interval:
+  - interval: 1s
+    then:
+      - if:
+          condition:
+            lvgl.page.is_showing: network_page
+          then:
+            - lambda: |-
+                const auto r = id(lan_bench).result();
+                static esphome::lan_speedtest::Result last{};
+                static bool first = true;
+                if (!first && last.phase == r.phase && last.rx == r.rx &&
+                    last.tx == r.tx && last.rtt == r.rtt) return;
+                first = false;
+                last = r;
+                const char *state = "Pret - appuyer sur Speedtest";
+                switch (r.phase) {
+                  case 'Q': state = "Connexion HTTPS au serveur..."; break;
+                  case 'R': state = "Telechargement HTTPS..."; break;
+                  case 'r': state = "RX mesure - attente TX"; break;
+                  case 'T': state = "Envoi HTTPS..."; break;
+                  case 'W': state = "Verification des resultats..."; break;
+                  case 'D': state = "Test termine - resultats verifies"; break;
+                  case 'E': state = "Echec - verifier Internet et logs"; break;
+                }
+                lv_label_set_text(id(net_state), state);
+                if (r.rx) lv_label_set_text_fmt(id(net_rx), "%u.%02u", (unsigned) (r.rx / 100), (unsigned) (r.rx % 100));
+                else lv_label_set_text(id(net_rx), "--");
+                if (r.phase == 'D') {
+                  lv_label_set_text_fmt(id(net_tx), "%u.%02u", (unsigned) (r.tx / 100), (unsigned) (r.tx % 100));
+                  lv_label_set_text_fmt(id(net_rtt), "%u.%02u ms", (unsigned) (r.rtt / 100), (unsigned) (r.rtt % 100));
+                } else {
+                  lv_label_set_text(id(net_tx), "--");
+                  lv_label_set_text(id(net_rtt), "-- ms");
+                }

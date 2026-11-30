@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [legacy, single_copy, v4, v4_lvgl_standard, v4_button]
+        profile: [legacy, single_copy, v4, v4_lvgl_standard, v4_button, v4_internet]
     steps:
       - uses: actions/checkout@v4
       - name: Compile exact LVGL benchmark and network service
@@ -36,6 +36,9 @@ jobs:
           python3 -c 'import secrets,base64; print("api_encryption_key: " + base64.b64encode(secrets.token_bytes(32)).decode())' >> yaml/secrets.yaml
           if [ "${{ matrix.profile }}" = v4 ]; then
             FILE=yaml/waveshare-lvgl-ortho-v4.yaml
+          elif [ "${{ matrix.profile }}" = v4_internet ]; then
+            FILE=yaml/waveshare-lvgl-ortho-v4-internet.yaml
+            sed -i '/^lan_speedtest_key:/d' yaml/secrets.yaml
           elif [ "${{ matrix.profile }}" = v4_button ]; then
             FILE=yaml/waveshare-lvgl-ortho-v4-button.yaml
           elif [ "${{ matrix.profile }}" = v4_lvgl_standard ]; then
@@ -51,9 +54,17 @@ jobs:
             grep -F 'peer: "${speedtest_server}"' "$FILE"
             grep -F 'id(lan_bench).run_test()' "$FILE"
           fi
+          if [ "${{ matrix.profile }}" = v4_internet ]; then
+            grep -F 'mode: internet' "$FILE"
+            ! grep -Eq 'lan_speedtest_key|speedtest_server|^  peer:' "$FILE"
+          fi
           esphome config "$FILE"
           esphome compile "$FILE"
           SDK=yaml/.esphome/build/waveshare-ortho-net/sdkconfig.waveshare-ortho-net
+          if [ "${{ matrix.profile }}" = v4_internet ]; then
+            grep -Fx CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y "$SDK"
+            grep -q '^#define USE_LAN_SPEEDTEST_INTERNET' yaml/.esphome/build/waveshare-ortho-net/src/esphome/core/defines.h
+          fi
           if [[ "${{ matrix.profile }}" == v4* ]]; then
             grep -Fx CONFIG_PORTALL_P4_RX_ENGINE=y "$SDK"
             grep -Fx CONFIG_ORTHO_TX_ACK_BATCH=y "$SDK"

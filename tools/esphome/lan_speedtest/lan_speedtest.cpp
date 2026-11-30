@@ -2,6 +2,9 @@
 #include "lan_speedtest.h"
 #include "protocol.h"
 #include "peer_client.h"
+#ifdef USE_LAN_SPEEDTEST_INTERNET
+#include "internet_client.h"
+#endif
 #include "esphome/core/log.h"
 #include "esphome/components/network/util.h"
 #include "esp_heap_caps.h"
@@ -18,7 +21,7 @@ void SpeedTest::loop() {
   // Only start the socket worker after ESPHome reports a connected network.
   if (started_ || !network::is_connected())
     return;
-  if (!peer_.empty()) {
+  if (has_client()) {
     started_ = true;
     this->disable_loop();
     return;
@@ -33,6 +36,13 @@ void SpeedTest::loop() {
   this->disable_loop();
 }
 void SpeedTest::dump_config() {
+#ifdef USE_LAN_SPEEDTEST_INTERNET
+  if (!endpoint_.empty()) {
+    ESP_LOGCONFIG(TAG, "Internet speedtest: %s (%u download / %u upload bytes)",
+                  endpoint_.c_str(), (unsigned) download_bytes_, (unsigned) upload_bytes_);
+    return;
+  }
+#endif
   if (peer_.empty())
     ESP_LOGCONFIG(TAG, "LAN speedtest listener: TCP %u", port_);
   else
@@ -63,7 +73,9 @@ void SpeedTest::request_failed() {
   if (result_.phase == 'Q') result_.phase = 'E';
 }
 void SpeedTest::run_test() {
-  if (peer_.empty() || !network::is_connected()) {
+  if (!has_client() || !network::is_connected()) {
+    std::lock_guard<std::mutex> lock(result_mutex_);
+    if (!client_running_) result_ = {'E'};
     ESP_LOGW(TAG, "Speedtest peer or connected network missing");
     return;
   }
@@ -74,7 +86,11 @@ void SpeedTest::run_test() {
     result_ = {'Q'};
     changed_at_ = micros_now();
   }
-  if (xTaskCreatePinnedToCore(peer_task, "lan_client", 4096, this, 3, nullptr, 1) != pdPASS) {
+  uint32_t stack = 4096;
+#ifdef USE_LAN_SPEEDTEST_INTERNET
+  if (!endpoint_.empty()) stack = 12288;
+#endif
+  if (xTaskCreatePinnedToCore(peer_task, "lan_client", stack, this, 3, nullptr, 1) != pdPASS) {
     std::lock_guard<std::mutex> lock(result_mutex_);
     client_running_ = false;
     result_ = {'E'};
@@ -90,10 +106,17 @@ void SpeedTest::run_peer() {
   if (!buffer) buffer = static_cast<char *>(heap_caps_malloc(CHUNK, MALLOC_CAP_8BIT));
   Result measured{};
   const char *stage = "allocation";
-  const bool ok = buffer && measure_peer(peer_.c_str(), port_, key_.c_str(), buffer,
-                                        measured, stage, observe, this);
-  if (buffer) heap_caps_free(buffer);
-  if (!ok) ESP_LOGE(TAG, "PST1 client failed at %s (%s:%u)", stage, peer_.c_str(), port_);
+  bool ok = false;
+  if (buffer) {
+#ifdef USE_LAN_SPEEDTEST_INTERNET
+    if (!endpoint_.empty())
+      ok = measure_internet(endpoint_, download_bytes_, upload_bytes_, buffer, measured, stage, observe, this);
+    else
+#endif
+      ok = measure_peer(peer_.c_str(), port_, key_.c_str(), buffer, measured, stage, observe, this);
+    heap_caps_free(buffer);
+  }
+  if (!ok) ESP_LOGE(TAG, "Speedtest client failed at %s", stage);
   observe(this, ok ? measured : Result{'E'});
   std::lock_guard<std::mutex> lock(result_mutex_);
   client_running_ = false;
