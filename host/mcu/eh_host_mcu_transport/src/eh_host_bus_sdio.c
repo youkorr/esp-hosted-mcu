@@ -403,6 +403,22 @@ static eh_host_port_sem_t *sem_double_buf_free;
 #else
 #define ORTHO_RX_CHAIN 0
 #endif
+/* Ortho SDIO V6: NEW_PACKET is cleared only once the length register reads
+ * zero, so the clear is no longer between the slave's announcement and the
+ * read a SW_AGGR co-processor is blocked on. Needs the chained reads above. */
+#if defined(CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR) && ORTHO_RX_CHAIN > 0
+#define ORTHO_RX_LAZY_CLEAR 1
+#else
+#define ORTHO_RX_LAZY_CLEAR 0
+#endif
+/* Times one SDIO command of the read loop into a count and a total, when the
+ * diagnostics are on; otherwise just runs it. */
+#if defined(CONFIG_ORTHO_RX_DIAGNOSTICS) && CONFIG_ORTHO_RX_DIAGNOSTICS
+#define ORTHO_TIMED(n, us, call) do { int64_t t0_ = esp_timer_get_time(); call; \
+	(n)++; (us) += (uint64_t)(esp_timer_get_time() - t0_); } while (0)
+#else
+#define ORTHO_TIMED(n, us, call) do { call; } while (0)
+#endif
 
 static uint32_t sdio_rx_slot_drops;   /* overrun drops; should stay 0 */
 #endif
@@ -1845,6 +1861,9 @@ static void sdio_read_task(void *pvParameters)
     uint64_t bytes = 0, read_us = 0, slot_us = 0;
     uint32_t reads = 0, read_max = 0, slot_max = 0, slot_wait = 0, drops = 0, errors = 0, cores[2] = {0};
     uint32_t chained_reads = 0;
+    /* Where the read task's time goes, command by command. */
+    uint64_t wait_us = 0, reg_us = 0, clr_us = 0;
+    uint32_t wait_n = 0, reg_n = 0, clr_n = 0;
 #endif
 #if ORTHO_RX_CHAIN > 0
 	/* Reads taken since the last interrupt; 0 means wait for the next one. */
@@ -1904,7 +1923,8 @@ static void sdio_read_task(void *pvParameters)
 #endif
 		{
 		ESP_LOGD(TAG, "--- Wait for SDIO intr ---");
-		res = eh_host_port_sdio_wait_slave_intr(sdio_handle, EH_HOST_PORT_WAIT_FOREVER);
+		ORTHO_TIMED(wait_n, wait_us,
+			res = eh_host_port_sdio_wait_slave_intr(sdio_handle, EH_HOST_PORT_WAIT_FOREVER));
 		ESP_LOGD(TAG, "--- SDIO intr received ---");
 		}
 
@@ -1922,7 +1942,9 @@ static void sdio_read_task(void *pvParameters)
 		SDIO_DRV_LOCK();
 
 #if DO_COMBINED_REG_READ
-			if (sdio_read_regs(reg_buf)) {
+			int regs_ret;
+			ORTHO_TIMED(reg_n, reg_us, regs_ret = sdio_read_regs(reg_buf));
+			if (regs_ret) {
 				SDIO_DRV_UNLOCK();
 				sdio_link_failed("failed to read registers");
 				continue;
@@ -1931,18 +1953,29 @@ static void sdio_read_task(void *pvParameters)
 		intr_index = (uint32_t *)&reg_buf[INT_RAW_INDEX];
 		interrupts = *intr_index;
 #else
-			if (sdio_get_intr(&interrupts)) {
+			int intr_ret;
+			ORTHO_TIMED(reg_n, reg_us, intr_ret = sdio_get_intr(&interrupts));
+			if (intr_ret) {
 				SDIO_DRV_UNLOCK();
 				sdio_link_failed("failed to read interrupt register");
 				continue;
 			}
 #endif
+#if ORTHO_RX_LAZY_CLEAR
+		/* NEW_PACKET stays set while data keeps coming; it is cleared below
+		 * when the length reads zero. Rare bits (throttle) go at once, so
+		 * they are acted on once each. */
+		if (interrupts & ~EH_SET_BIT(SDIO_INT_NEW_PACKET))
+			ORTHO_TIMED(clr_n, clr_us,
+				sdio_clear_intr(interrupts & ~EH_SET_BIT(SDIO_INT_NEW_PACKET)));
+#else
 #if ORTHO_RX_CHAIN > 0
 		/* A chained look clears nothing until data is found: if it finds
 		 * none, bits left set wake the ordinary path at once. */
 		if (!chained)
 #endif
-		sdio_clear_intr(interrupts);
+		ORTHO_TIMED(clr_n, clr_us, sdio_clear_intr(interrupts));
+#endif
 
 		ESP_LOGV(TAG, "Intr: %08"PRIX32, interrupts);
 
@@ -1978,7 +2011,21 @@ static void sdio_read_task(void *pvParameters)
 			sdio_link_failed("PKT_LEN bus fault");
 			continue;
 		}
-#if ORTHO_RX_CHAIN > 0
+#if ORTHO_RX_LAZY_CLEAR
+		if (!ret && !len_from_slave) {
+			/* The slave is empty. If NEW_PACKET is still set, clear it now and
+			 * look once more: a packet queued between the length read and the
+			 * clear raised no new interrupt, but its length is there. The
+			 * task only sleeps after a look that follows the last clear. */
+			if (interrupts & EH_SET_BIT(SDIO_INT_NEW_PACKET)) {
+				ORTHO_TIMED(clr_n, clr_us,
+					sdio_clear_intr(EH_SET_BIT(SDIO_INT_NEW_PACKET)));
+				chain = 1;
+			}
+			SDIO_DRV_UNLOCK();
+			continue;
+		}
+#elif ORTHO_RX_CHAIN > 0
 		if (chained && !ret && !len_from_slave) {
 			/* Nothing more waiting: the chain ends, and the next loop sleeps
 			 * until the interrupt. Not a fault, so not a warning. */
@@ -1986,7 +2033,7 @@ static void sdio_read_task(void *pvParameters)
 			continue;
 		}
 		if (chained && !ret && interrupts)
-			sdio_clear_intr(interrupts);
+			ORTHO_TIMED(clr_n, clr_us, sdio_clear_intr(interrupts));
 #endif
 		if (ret || !len_from_slave) {
 			ESP_LOGW(TAG, "invalid ret or len_from_slave: %d %ld", ret, len_from_slave);
@@ -2180,10 +2227,14 @@ static void sdio_read_task(void *pvParameters)
                 " B=%" PRIu64 " us=%" PRIu64 " max_us=%" PRIu32
                 " slot_wait=%" PRIu32 " slot_us=%" PRIu64 " slot_max_us=%" PRIu32
                 " drops=%" PRIu32 " read_err=%" PRIu32 " core0=%" PRIu32 " core1=%" PRIu32
-                " chain=%d chained=%" PRIu32,
+                " chain=%d chained=%" PRIu32 " lazy=%d wait_n=%" PRIu32 " wait_us=%" PRIu64
+                " reg_n=%" PRIu32 " reg_us=%" PRIu64 " clr_n=%" PRIu32 " clr_us=%" PRIu64,
                 elapsed / 1000, EH_HOST_PORT_SDIO_RX_STAGING_SLOTS, reads, bytes,
                 read_us, read_max, slot_wait, slot_us, slot_max, drops, errors, cores[0], cores[1],
-                ORTHO_RX_CHAIN, chained_reads);
+                ORTHO_RX_CHAIN, chained_reads, ORTHO_RX_LAZY_CLEAR,
+                wait_n, wait_us, reg_n, reg_us, clr_n, clr_us);
+            wait_us = reg_us = clr_us = 0;
+            wait_n = reg_n = clr_n = 0;
             cores[0] = cores[1] = 0;
             bytes = read_us = slot_us = 0;
             reads = read_max = slot_max = slot_wait = drops = errors = 0;

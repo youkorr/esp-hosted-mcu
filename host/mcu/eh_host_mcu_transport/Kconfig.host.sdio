@@ -52,6 +52,20 @@ if ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO
 		  clears no interrupt. 0 keeps the original interrupt-per-read path.
 		  No new memory, no coprocessor or wire protocol change.
 
+	config ORTHO_SDIO_RX_LAZY_CLEAR
+		bool "Experimental Ortho SDIO: clear NEW_PACKET only when the slave is empty"
+		depends on ORTHO_SDIO_RX_CHAIN != 0
+		default n
+		help
+		  A co-processor in SW_AGGR mode waits, blocked, until the host has
+		  read its aggregate. Clearing the slave's NEW_PACKET interrupt
+		  before that read keeps it waiting one more SDIO command. With this
+		  on, NEW_PACKET is left set while data keeps coming and is cleared
+		  only when the length register reads zero, followed by one more
+		  look, so a packet queued around the clear is never missed. Other
+		  interrupt bits are still cleared as soon as they are seen.
+		  Needs chained reads. No coprocessor or wire protocol change.
+
 	config ORTHO_RX_DIAGNOSTICS
 		bool "Ortho RX experimental timing and telemetry"
 		depends on IDF_TARGET_ESP32P4
