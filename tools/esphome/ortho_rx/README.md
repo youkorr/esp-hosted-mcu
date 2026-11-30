@@ -1,4 +1,4 @@
-# Ortho SDIO V4 — experimental RX/TX candidate
+# Ortho SDIO V5 — experimental RX/TX candidate
 
 Independent of Portall, LVGL, display controllers, audio and games. The same
 host driver can serve any application using ESP-Hosted Wi-Fi over SDIO on a
@@ -17,7 +17,7 @@ external_components:
   - source:
       type: git
       url: https://github.com/youkorr/esp-hosted-mcu.git
-      ref: experimental-ortho-sdio-v4
+      ref: experimental-ortho-sdio-v5
       path: tools/esphome
     components: [ortho_rx]
     refresh: 0s
@@ -28,6 +28,7 @@ ortho_rx:
   memory: sram_preferred
   staging_slots: 3
   tx_ack_batch: true
+  rx_chain: 4
   diagnostics: false
   update_interval: 10s
 ```
@@ -43,6 +44,7 @@ dependency, not a second Wi-Fi driver. Streaming RX is selected automatically.
 | memory | existing / sram_preferred | existing allocator / prefer internal DMA RAM, fallback if needed |
 | staging_slots | 1–8 | reusable SDIO staging slots; 3 in V2 (experimental) |
 | tx_ack_batch | true / false | batch up to four already queued pure IPv4 TCP ACKs in negotiated SW_AGGR; no timer |
+| rx_chain | 0–16 | V5: after a read, keep reading while the C6 already holds more, at most this many reads in a row, instead of one interrupt per read; 0 is V4 |
 | diagnostics | true / false | compile in experimental timing, counters and periodic logs (default false) |
 | update_interval | time | snapshot interval, default 10s |
 
@@ -74,12 +76,30 @@ framework.components override for espressif/esp_hosted. Clean build files
 when switching. To roll back remove ortho_rx and clean/rebuild with the
 original dependency configuration.
 
+## V5: chained RX reads
+
+V4 reads the C6 once per SDIO interrupt: wake on the interrupt, read the
+interrupt and length registers, clear the interrupt, read the data, then
+sleep until the next interrupt, even when the C6 queued more while the bus
+was busy. V5 looks at the length register again right after a successful
+read and keeps reading while data waits, at most `rx_chain` reads in a row.
+Between two reads the bus lock is released and the task yields, so TX (TCP
+ACKs, audio) keeps its turn at the same priority. A look that finds nothing
+ends the chain silently and clears no interrupt, so bits it left set wake the
+ordinary path at once. `rx_chain: 0` is V4 exactly. Everything else is V4.
+
+With `diagnostics: true`, the `ortho_rx` line also gives `reads=` (SDIO data
+reads in the interval), `B/read=` (bytes each carried) and `chained=` (reads
+taken without waiting for an interrupt). Compare the same workload with
+`rx_chain: 0` and `rx_chain: 4`, one change at a time: `SDIO_rx`, `B/read`,
+and video or audio stalls. Not yet measured on hardware.
+
 ## Native ESP-IDF
 
 The underlying driver can already be used without ESPHome. Pin the
 espressif/esp_hosted dependency to Git repository
 https://github.com/youkorr/esp-hosted-mcu.git at
-980a8b3f699a628d94532bae22e3cf1ae87e4277 (use a project-local dependency
+2524ccd167658ea2c11139cbb9042dea203be9fb (use a project-local dependency
 override if another component requests the registry version).
 Use an existing ESP-Hosted SDIO streaming example/configuration and set:
 
@@ -90,6 +110,7 @@ CONFIG_PORTALL_P4_SDIO_AFFINITY=2
 CONFIG_PORTALL_P4_RX_SRAM=1
 CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS=3
 CONFIG_ORTHO_TX_ACK_BATCH=y
+CONFIG_ORTHO_SDIO_RX_CHAIN=4
 # CONFIG_ORTHO_RX_DIAGNOSTICS is not set
 ```
 

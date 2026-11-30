@@ -4,5 +4,5 @@ overrides:
       with:
         espressif/esp_hosted:
           git: https://github.com/youkorr/esp-hosted-mcu.git
-          version: 980a8b3f699a628d94532bae22e3cf1ae87e4277
+          version: 2524ccd167658ea2c11139cbb9042dea203be9fb
       reason: "Use the experimental Ortho RX SDIO host driver"
