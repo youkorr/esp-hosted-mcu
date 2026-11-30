@@ -162,6 +162,14 @@ static const char TAG[] = "eh_sdio";
  * Individual counters are atomic; snapshots are not a transaction. */
 static _Atomic uint32_t ortho_rx_direct, ortho_rx_fallback, ortho_rx_bytes;
 static _Atomic uint32_t ortho_rx_wire_bytes, ortho_rx_ready, ortho_rx_sram;
+/* SDIO data reads, and those taken by a chained look rather than after an
+ * interrupt. Apart from the snapshot above so its eight-entry ABI stays. */
+static _Atomic uint32_t ortho_rx_reads, ortho_rx_chained;
+void portall_ortho_rx_reads(uint32_t out[2])
+{
+    out[0] = atomic_load(&ortho_rx_reads);
+    out[1] = atomic_load(&ortho_rx_chained);
+}
 void portall_ortho_rx_snapshot(uint32_t out[8])
 {
 #if defined(CONFIG_PORTALL_P4_RX_ENGINE) && CONFIG_PORTALL_P4_RX_ENGINE
@@ -387,6 +395,14 @@ static eh_host_port_sem_t *sem_double_buf_free;
  * per-attempt comfortably above the host's wait granularity so it blocks. */
 #define SDIO_RX_SLOT_WAIT_MS       20
 #define SDIO_RX_SLOT_WAIT_RETRIES  2   /* 2 x 20ms = 40ms give-up ceiling (stall only) */
+/* Ortho SDIO V5: reads taken back to back, without waiting for the slave's
+ * interrupt, while its length register says more is already waiting. */
+#if defined(CONFIG_ORTHO_SDIO_RX_CHAIN) && \
+	EH_HOST_PORT_SDIO_HOST_RX_MODE == EH_HOST_PORT_SDIO_HOST_STREAMING_MODE
+#define ORTHO_RX_CHAIN CONFIG_ORTHO_SDIO_RX_CHAIN
+#else
+#define ORTHO_RX_CHAIN 0
+#endif
 
 static uint32_t sdio_rx_slot_drops;   /* overrun drops; should stay 0 */
 #endif
@@ -1828,6 +1844,11 @@ static void sdio_read_task(void *pvParameters)
     int64_t since = esp_timer_get_time(), elapsed;
     uint64_t bytes = 0, read_us = 0, slot_us = 0;
     uint32_t reads = 0, read_max = 0, slot_max = 0, slot_wait = 0, drops = 0, errors = 0, cores[2] = {0};
+    uint32_t chained_reads = 0;
+#endif
+#if ORTHO_RX_CHAIN > 0
+	/* Reads taken since the last interrupt; 0 means wait for the next one. */
+	uint32_t chain = 0;
 #endif
 
 #if DO_COMBINED_REG_READ
@@ -1870,10 +1891,22 @@ static void sdio_read_task(void *pvParameters)
 	sdio_generate_slave_intr(ESP_OPEN_DATA_PATH);
 
 	while (s_running) {
-
+#if ORTHO_RX_CHAIN > 0
+		/* After a read, the slave has often queued more while the bus was
+		 * busy. Ask its length register at once rather than sleeping until
+		 * the interrupt for data that is already there. Any early `continue`
+		 * below ends the chain, because `chain` is cleared here. */
+		const uint32_t chained = chain;
+		chain = 0;
+		if (chained) {
+			res = ESP_OK;
+		} else
+#endif
+		{
 		ESP_LOGD(TAG, "--- Wait for SDIO intr ---");
 		res = eh_host_port_sdio_wait_slave_intr(sdio_handle, EH_HOST_PORT_WAIT_FOREVER);
 		ESP_LOGD(TAG, "--- SDIO intr received ---");
+		}
 
 		if (!s_running) {
 			break;
@@ -1904,6 +1937,11 @@ static void sdio_read_task(void *pvParameters)
 				continue;
 			}
 #endif
+#if ORTHO_RX_CHAIN > 0
+		/* A chained look clears nothing until data is found: if it finds
+		 * none, bits left set wake the ordinary path at once. */
+		if (!chained)
+#endif
 		sdio_clear_intr(interrupts);
 
 		ESP_LOGV(TAG, "Intr: %08"PRIX32, interrupts);
@@ -1914,7 +1952,11 @@ static void sdio_read_task(void *pvParameters)
 		if (EH_SET_BIT(SDIO_INT_STOP_THROTTLE) & interrupts)
 			eh_host_wifi_tx_set_throttle(false);
 
-		if (!(EH_SET_BIT(SDIO_INT_NEW_PACKET) & interrupts)) {
+		if (!(EH_SET_BIT(SDIO_INT_NEW_PACKET) & interrupts)
+#if ORTHO_RX_CHAIN > 0
+		    && !chained
+#endif
+		    ) {
 
 			SDIO_DRV_UNLOCK();
 			continue;
@@ -1936,6 +1978,16 @@ static void sdio_read_task(void *pvParameters)
 			sdio_link_failed("PKT_LEN bus fault");
 			continue;
 		}
+#if ORTHO_RX_CHAIN > 0
+		if (chained && !ret && !len_from_slave) {
+			/* Nothing more waiting: the chain ends, and the next loop sleeps
+			 * until the interrupt. Not a fault, so not a warning. */
+			SDIO_DRV_UNLOCK();
+			continue;
+		}
+		if (chained && !ret && interrupts)
+			sdio_clear_intr(interrupts);
+#endif
 		if (ret || !len_from_slave) {
 			ESP_LOGW(TAG, "invalid ret or len_from_slave: %d %ld", ret, len_from_slave);
 
@@ -2049,9 +2101,17 @@ static void sdio_read_task(void *pvParameters)
 
 #if defined(CONFIG_ORTHO_RX_DIAGNOSTICS) && CONFIG_ORTHO_RX_DIAGNOSTICS
         reads++;
+#if ORTHO_RX_CHAIN > 0
+        chained_reads += chained != 0;
+#endif
         bytes += len_from_slave;
 #if defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_IDF_TARGET_ESP32P4
         atomic_fetch_add(&ortho_rx_wire_bytes, len_from_slave);
+        atomic_fetch_add(&ortho_rx_reads, 1);
+#if ORTHO_RX_CHAIN > 0
+        if (chained)
+            atomic_fetch_add(&ortho_rx_chained, 1);
+#endif
 #endif
         portall_p4_sample_core(cores);
 #endif
@@ -2090,6 +2150,15 @@ static void sdio_read_task(void *pvParameters)
 			double_buf.count++;
 			if (s_running && sem_double_buf_xfer_data)
 				eh_host_port_sem_post(sem_double_buf_xfer_data);
+#if ORTHO_RX_CHAIN > 0
+			/* Look again before sleeping, up to the bound. Yield first: the
+			 * bus lock is free and the writer (TCP ACKs, audio) runs at this
+			 * same priority, so it gets the bus between two chained reads. */
+			if (chained < ORTHO_RX_CHAIN) {
+				chain = chained + 1;
+				eh_host_port_task_delay_ms(0);
+			}
+#endif
 		} else {
 #if defined(CONFIG_ORTHO_RX_DIAGNOSTICS) && CONFIG_ORTHO_RX_DIAGNOSTICS
 			drops++;
@@ -2110,12 +2179,15 @@ static void sdio_read_task(void *pvParameters)
             ESP_LOGI("ortho_rx.sdio", "read ms=%" PRIi64 " slots=%d n=%" PRIu32
                 " B=%" PRIu64 " us=%" PRIu64 " max_us=%" PRIu32
                 " slot_wait=%" PRIu32 " slot_us=%" PRIu64 " slot_max_us=%" PRIu32
-                " drops=%" PRIu32 " read_err=%" PRIu32 " core0=%" PRIu32 " core1=%" PRIu32,
+                " drops=%" PRIu32 " read_err=%" PRIu32 " core0=%" PRIu32 " core1=%" PRIu32
+                " chain=%d chained=%" PRIu32,
                 elapsed / 1000, EH_HOST_PORT_SDIO_RX_STAGING_SLOTS, reads, bytes,
-                read_us, read_max, slot_wait, slot_us, slot_max, drops, errors, cores[0], cores[1]);
+                read_us, read_max, slot_wait, slot_us, slot_max, drops, errors, cores[0], cores[1],
+                ORTHO_RX_CHAIN, chained_reads);
             cores[0] = cores[1] = 0;
             bytes = read_us = slot_us = 0;
             reads = read_max = slot_max = slot_wait = drops = errors = 0;
+            chained_reads = 0;
         }
 #endif
 		}

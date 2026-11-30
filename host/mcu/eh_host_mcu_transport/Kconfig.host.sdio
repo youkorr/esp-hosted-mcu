@@ -38,6 +38,20 @@ if ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO
 		  Preserve other small-packet bypasses and strict lane priority.
 		  No new buffer allocation or coprocessor protocol changes.
 
+	config ORTHO_SDIO_RX_CHAIN
+		int "Experimental Ortho SDIO chained RX reads"
+		depends on IDF_TARGET_ESP32P4 && ESP_HOSTED_HOST_SDIO_RX_STREAMING_MODE
+		range 0 16
+		default 0
+		help
+		  After a successful read, read the slave's length register again at
+		  once and keep reading while data is waiting, at most this many
+		  reads in a row, instead of sleeping until the next SDIO interrupt.
+		  The bus lock is released and the task yields between two reads,
+		  so TX keeps its turn. A look that finds nothing ends the chain and
+		  clears no interrupt. 0 keeps the original interrupt-per-read path.
+		  No new memory, no coprocessor or wire protocol change.
+
 	config ORTHO_RX_DIAGNOSTICS
 		bool "Ortho RX experimental timing and telemetry"
 		depends on IDF_TARGET_ESP32P4
