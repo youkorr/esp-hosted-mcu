@@ -38,7 +38,6 @@ jobs:
             FILE=yaml/waveshare-lvgl-ortho-v4.yaml
           elif [ "${{ matrix.profile }}" = v4_button ]; then
             FILE=yaml/waveshare-lvgl-ortho-v4-button.yaml
-            printf '%s\n' 'lan_speedtest_url: "http://192.0.2.1:5202/start"' >> yaml/secrets.yaml
           elif [ "${{ matrix.profile }}" = v4_lvgl_standard ]; then
             FILE=yaml/waveshare-lvgl-standard-ortho-v4.yaml
           else
@@ -48,7 +47,8 @@ jobs:
             fi
           fi
           if [ "${{ matrix.profile }}" = v4_button ]; then
-            grep -F 'url: !secret lan_speedtest_url' "$FILE"
+            grep -F 'url: "http://${speedtest_server}:${speedtest_control_port}/start"' "$FILE"
+            ! grep -F 'lan_speedtest_url' "$FILE"
             grep -F 'script.execute: start_network_bench' "$FILE"
           else
             ! grep -Eq 'lan_speedtest_url|^http_request:|start_network_bench' "$FILE"

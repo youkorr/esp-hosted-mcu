@@ -30,7 +30,7 @@ Use `waveshare-lvgl-standard-ortho-v4.yaml` to test the same V4 network profile 
 
 ## Optional touchscreen / Home Assistant Speedtest button
 
-Use `waveshare-lvgl-ortho-v4-button.yaml` (same graphics and V4 settings as the original). Add `lan_speedtest_url: "http://192.168.1.158:5202/start"` to secrets.yaml, adjusting the Unraid IP if necessary. Only this profile needs that secret. Start the optional authenticated HTTP peer on the LAN machine with `python3 lan_speedtest.py --serve`, or on Unraid:
+Use `waveshare-lvgl-ortho-v4-button.yaml` (same graphics and V4 settings as the original). The YAML defines `speedtest_server: "192.168.1.158"` and `speedtest_control_port: "5202"` in substitutions; adjust the Unraid IP there if necessary. No extra URL secret is needed. Start the optional authenticated HTTP peer on the LAN machine with `python3 lan_speedtest.py --serve`, or on Unraid:
 
 ```sh
 docker run --rm -it --name ortho-speedtest --network host \

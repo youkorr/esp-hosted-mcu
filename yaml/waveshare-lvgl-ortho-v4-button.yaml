@@ -3,7 +3,12 @@
 # Waveshare 7B 1024x600, known LVGL benchmark from ppa-alternative-
 # No Portall application, server, audio, or JPEG streaming.
 # Use the same C6 firmware, network and LVGL workload in both tests.
-# Secrets: wifi_ssid, wifi_password, api_encryption_key, lan_speedtest_key (64 hex), lan_speedtest_url.
+# Secrets: wifi_ssid, wifi_password, api_encryption_key, lan_speedtest_key (64 hex).
+# LAN peer address (Unraid); adjust if your server IP changes.
+substitutions:
+  speedtest_server: "192.168.1.158"
+  speedtest_control_port: "5202"
+
 lvgl_ortho:
   id: ortho
   rotation: 180          # the 7B turned over (ESPHome's degrees)
@@ -71,7 +76,7 @@ script:
             lambda: return id(lan_bench).request_test();
           then:
             - http_request.post:
-                url: !secret lan_speedtest_url
+                url: "http://${speedtest_server}:${speedtest_control_port}/start"
                 request_headers:
                   X-Speedtest-Key: !secret lan_speedtest_key
                 on_response:
