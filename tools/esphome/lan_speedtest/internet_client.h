@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Streaming HTTPS benchmark; no large request/response allocation or LAN key.
 #pragma once
+#include "esphome/core/defines.h"
+#ifdef USE_LAN_SPEEDTEST_INTERNET
 #include "protocol.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
@@ -126,3 +128,5 @@ inline bool measure_internet(const std::string &base, uint32_t down, uint32_t up
   return internet_upload(base, up, buffer, result.tx);
 }
 }  // namespace esphome::lan_speedtest
+
+#endif  // USE_LAN_SPEEDTEST_INTERNET

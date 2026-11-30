@@ -29,7 +29,7 @@ inline bool peer_line(int fd, char *line, size_t cap) {
 }
 inline bool peer_connect(PeerSocket &s, const char *host, uint16_t port,
                          const char *key, char op, uint32_t *rtt = nullptr) {
-  s.fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  s.fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (s.fd < 0 || s.fd >= FD_SETSIZE) return false;
   sockaddr_in a{};
   a.sin_family = AF_INET;

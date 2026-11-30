@@ -45,6 +45,7 @@ int main() {
 '''
 
 PEER_SOURCE = r'''
+namespace esphome { namespace socket {} }
 #include "peer_client.h"
 #include <cstdlib>
 #include <signal.h>
