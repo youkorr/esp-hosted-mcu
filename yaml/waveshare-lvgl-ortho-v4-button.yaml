@@ -1,13 +1,12 @@
-# Optional touch/HA trigger variant; original server-initiated YAML remains unchanged.
+# Direct P4 TCP client with touch/HA button; no HTTP trigger or Unraid required.
 # Full experimental Ortho SDIO V4; compare to the isolated PR separately.
 # Waveshare 7B 1024x600, known LVGL benchmark from ppa-alternative-
 # No Portall application, server, audio, or JPEG streaming.
 # Use the same C6 firmware, network and LVGL workload in both tests.
 # Secrets: wifi_ssid, wifi_password, api_encryption_key, lan_speedtest_key (64 hex).
-# LAN peer address (Unraid); adjust if your server IP changes.
+# Existing Guition Portall speedtest listener; change to your PST1 peer if needed.
 substitutions:
-  speedtest_server: "192.168.1.158"
-  speedtest_control_port: "5202"
+  speedtest_server: "192.168.1.15"
 
 lvgl_ortho:
   id: ortho
@@ -56,36 +55,18 @@ ortho_rx:
 
 lan_speedtest:
   id: lan_bench
+  peer: "${speedtest_server}"
   port: 5201
   key: !secret lan_speedtest_key
 
 network:
   enable_high_performance: true
 
-http_request:
-  timeout: 3s
-  verify_ssl: false
-  follow_redirects: false
-
 script:
   - id: start_network_bench
     mode: single
     then:
-      - if:
-          condition:
-            lambda: return id(lan_bench).request_test();
-          then:
-            - http_request.post:
-                url: "http://${speedtest_server}:${speedtest_control_port}/start"
-                request_headers:
-                  X-Speedtest-Key: !secret lan_speedtest_key
-                on_response:
-                  then:
-                    - lambda: |-
-                        if (response->status_code != 202) id(lan_bench).request_failed();
-                on_error:
-                  then:
-                    - lambda: id(lan_bench).request_failed();
+      - lambda: id(lan_bench).run_test();
 
 logger:
   level: INFO
@@ -170,7 +151,7 @@ lvgl:
             id: net_state
             x: 36
             y: 78
-            text: "En attente du test depuis Unraid"
+            text: "Pret - appuyer sur Speedtest"
             text_font: montserrat_20
             text_color: 0xB8C4D9
         - obj:
@@ -402,15 +383,15 @@ interval:
                     last.tx == r.tx && last.rtt == r.rtt) return;
                 first = false;
                 last = r;
-                const char *state = "En attente du test depuis Unraid";
+                const char *state = "Pret - appuyer sur Speedtest";
                 switch (r.phase) {
-                  case 'Q': state = "Demande envoyee au serveur LAN..."; break;
+                  case 'Q': state = "Connexion TCP au correspondant..."; break;
                   case 'R': state = "Reception TCP en cours..."; break;
                   case 'r': state = "RX mesure - attente TX"; break;
                   case 'T': state = "Emission TCP en cours..."; break;
                   case 'W': state = "Verification des resultats..."; break;
                   case 'D': state = "Test termine - resultats verifies"; break;
-                  case 'E': state = "Echec - verifier serveur LAN, IP et cle"; break;
+                  case 'E': state = "Echec - verifier correspondant, IP et cle"; break;
                 }
                 lv_label_set_text(id(net_state), state);
                 if (r.rx) lv_label_set_text_fmt(id(net_rx), "%u.%02u", (unsigned) (r.rx / 100), (unsigned) (r.rx % 100));

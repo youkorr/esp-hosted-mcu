@@ -44,6 +44,25 @@ int main() {
 }
 '''
 
+PEER_SOURCE = r'''
+#include "peer_client.h"
+#include <cstdlib>
+#include <signal.h>
+using namespace esphome::lan_speedtest;
+int main(int argc, char **argv) {
+  if (argc != 3) return 2;
+  signal(SIGPIPE, SIG_IGN);
+  char buffer[CHUNK];
+  Result r;
+  const char *stage = "";
+  if (!measure_peer("127.0.0.1", uint16_t(atoi(argv[1])), argv[2], buffer, r, stage)) {
+    fprintf(stderr, "failed: %s\n", stage);
+    return 1;
+  }
+  printf("%u %u %u\n", r.rx, r.tx, r.rtt);
+}
+'''
+
 class Test(unittest.TestCase):
     def test_real_wire_and_report(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -53,6 +72,12 @@ class Test(unittest.TestCase):
             subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
                             "-O2", "-I" + str(ROOT / "tools/esphome/lan_speedtest"),
                             str(src), "-o", str(exe)], check=True)
+            peer_src = pathlib.Path(tmp) / "peer.cpp"
+            peer_exe = pathlib.Path(tmp) / "peer"
+            peer_src.write_text(PEER_SOURCE)
+            subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                            "-O2", "-I" + str(ROOT / "tools/esphome/lan_speedtest"),
+                            str(peer_src), "-o", str(peer_exe)], check=True)
             p = subprocess.Popen([str(exe)], stdout=subprocess.PIPE, text=True)
             try:
                 host, port = "127.0.0.1", int(p.stdout.readline())
@@ -74,6 +99,15 @@ class Test(unittest.TestCase):
                 expected = "RESULT " + " ".join(str(round(r[k] * 100))
                                                  for k in ("rx", "tx", "rtt"))
                 self.assertEqual(p.stdout.readline().strip(), expected)
+                bad = subprocess.run([str(peer_exe), str(port), "2" * 64],
+                                     capture_output=True, timeout=15)
+                self.assertEqual(bad.returncode, 1)
+                good = subprocess.run([str(peer_exe), str(port), KEY], capture_output=True,
+                                      text=True, timeout=35, check=True)
+                rx, tx, rtt = map(int, good.stdout.split())
+                self.assertGreater(rx, 0)
+                self.assertGreater(tx, 0)
+                self.assertGreaterEqual(rtt, 0)
             finally:
                 p.terminate()
                 p.wait(timeout=5)

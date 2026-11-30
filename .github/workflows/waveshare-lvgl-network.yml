@@ -46,12 +46,10 @@ jobs:
               sed -i 's/single_copy: true  # A\/B/single_copy: false # A\/B/' "$FILE"
             fi
           fi
+          ! grep -Eq 'lan_speedtest_url|^http_request:' "$FILE"
           if [ "${{ matrix.profile }}" = v4_button ]; then
-            grep -F 'url: "http://${speedtest_server}:${speedtest_control_port}/start"' "$FILE"
-            ! grep -F 'lan_speedtest_url' "$FILE"
-            grep -F 'script.execute: start_network_bench' "$FILE"
-          else
-            ! grep -Eq 'lan_speedtest_url|^http_request:|start_network_bench' "$FILE"
+            grep -F 'peer: "${speedtest_server}"' "$FILE"
+            grep -F 'id(lan_bench).run_test()' "$FILE"
           fi
           esphome config "$FILE"
           esphome compile "$FILE"

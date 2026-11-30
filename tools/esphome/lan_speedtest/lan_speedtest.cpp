@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "lan_speedtest.h"
 #include "protocol.h"
+#include "peer_client.h"
 #include "esphome/core/log.h"
 #include "esphome/components/network/util.h"
 #include "esp_heap_caps.h"
@@ -17,6 +18,11 @@ void SpeedTest::loop() {
   // Only start the socket worker after ESPHome reports a connected network.
   if (started_ || !network::is_connected())
     return;
+  if (!peer_.empty()) {
+    started_ = true;
+    this->disable_loop();
+    return;
+  }
   if (xTaskCreatePinnedToCore(task, "lan_test", 4096, this, 3, nullptr, 1) != pdPASS) {
     ESP_LOGE(TAG, "Could not create speedtest task");
     this->mark_failed();
@@ -27,12 +33,15 @@ void SpeedTest::loop() {
   this->disable_loop();
 }
 void SpeedTest::dump_config() {
-  ESP_LOGCONFIG(TAG, "LAN speedtest: TCP %u (authenticated, opt-in)", port_);
+  if (peer_.empty())
+    ESP_LOGCONFIG(TAG, "LAN speedtest listener: TCP %u", port_);
+  else
+    ESP_LOGCONFIG(TAG, "LAN speedtest client: %s:%u (PST1)", peer_.c_str(), port_);
 }
 Result SpeedTest::result() {
   std::lock_guard<std::mutex> lock(result_mutex_);
   auto snapshot = result_;
-  if ((snapshot.phase == 'Q' || snapshot.phase == 'r' || snapshot.phase == 'W') &&
+  if (!client_running_ && (snapshot.phase == 'Q' || snapshot.phase == 'r' || snapshot.phase == 'W') &&
       micros_now() - changed_at_ > 20 * SECOND) {
     result_.phase = 'E';
     snapshot = result_;
@@ -52,6 +61,42 @@ bool SpeedTest::request_test() {
 void SpeedTest::request_failed() {
   std::lock_guard<std::mutex> lock(result_mutex_);
   if (result_.phase == 'Q') result_.phase = 'E';
+}
+void SpeedTest::run_test() {
+  if (peer_.empty() || !network::is_connected()) {
+    ESP_LOGW(TAG, "Speedtest peer or connected network missing");
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(result_mutex_);
+    if (client_running_) return;
+    client_running_ = true;
+    result_ = {'Q'};
+    changed_at_ = micros_now();
+  }
+  if (xTaskCreatePinnedToCore(peer_task, "lan_client", 4096, this, 3, nullptr, 1) != pdPASS) {
+    std::lock_guard<std::mutex> lock(result_mutex_);
+    client_running_ = false;
+    result_ = {'E'};
+    ESP_LOGE(TAG, "Could not create speedtest client task");
+  }
+}
+void SpeedTest::peer_task(void *arg) {
+  static_cast<SpeedTest *>(arg)->run_peer();
+  vTaskDelete(nullptr);
+}
+void SpeedTest::run_peer() {
+  auto *buffer = static_cast<char *>(heap_caps_malloc(CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!buffer) buffer = static_cast<char *>(heap_caps_malloc(CHUNK, MALLOC_CAP_8BIT));
+  Result measured{};
+  const char *stage = "allocation";
+  const bool ok = buffer && measure_peer(peer_.c_str(), port_, key_.c_str(), buffer,
+                                        measured, stage, observe, this);
+  if (buffer) heap_caps_free(buffer);
+  if (!ok) ESP_LOGE(TAG, "PST1 client failed at %s (%s:%u)", stage, peer_.c_str(), port_);
+  observe(this, ok ? measured : Result{'E'});
+  std::lock_guard<std::mutex> lock(result_mutex_);
+  client_running_ = false;
 }
 void SpeedTest::observe(void *arg, Result event) {
   auto *self = static_cast<SpeedTest *>(arg);
