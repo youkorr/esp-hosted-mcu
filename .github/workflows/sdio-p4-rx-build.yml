@@ -1,0 +1,72 @@
+# CI only, not part of the pull request: builds the ESP32-P4 iperf host
+# example with the new SDIO settings off, all on, and chained reads alone,
+# on two ESP-IDF versions, and fails on any warning in the changed files.
+name: SDIO P4 RX options build
+on:
+  push:
+    branches: [sdio-p4-rx-pr-ci]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ACK classifier, host compiler, sanitizers
+        run: |
+          gcc -std=c99 -Wall -Werror -fsanitize=address,undefined \
+            -I host/mcu/eh_host_mcu_transport/src \
+            tests/unit/sdio_tx_ack/test_sdio_tx_ack.c -o test_sdio_tx_ack
+          ./test_sdio_tx_ack | tee out.txt
+          grep -q 'all passed' out.txt
+      - name: Kconfig dead gates
+        run: python3 tools/check_kconfig_symbols.py --strict
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        idf: [release-v5.5, latest]
+        profile: [off, all, chain]
+    name: esp32p4 iperf host, IDF ${{ matrix.idf }}, ${{ matrix.profile }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container: espressif/idf:${{ matrix.idf }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh" >/dev/null
+          cd examples/wifi/iperf/mcu_host
+          echo 'CONFIG_ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO=y' > ci.defaults
+          case '${{ matrix.profile }}' in
+            all) cat >> ci.defaults <<'EOF'
+          CONFIG_ESP_HOSTED_HOST_SDIO_TASK_AFFINITY=2
+          CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_PREFER_SRAM=y
+          CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS=3
+          CONFIG_ESP_HOSTED_HOST_SDIO_RX_SINGLE_COPY=y
+          CONFIG_ESP_HOSTED_HOST_SDIO_TX_ACK_BATCH=y
+          CONFIG_ESP_HOSTED_HOST_SDIO_RX_CHAIN=4
+          CONFIG_ESP_HOSTED_HOST_SDIO_RX_LAZY_CLEAR=y
+          EOF
+            ;;
+            chain) echo 'CONFIG_ESP_HOSTED_HOST_SDIO_RX_CHAIN=4' >> ci.defaults ;;
+          esac
+          sed -i 's/^ *//' ci.defaults
+          cat ci.defaults
+          idf.py -DSDKCONFIG_DEFAULTS='sdkconfig.defaults;ci.defaults' set-target esp32p4 > /dev/null
+          set +e
+          idf.py build 2>&1 | tee build.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          test "$rc" -eq 0
+          grep -E '^CONFIG_ESP_HOSTED_HOST_(TRANSPORT_BUS_SDIO|SDIO_RX_STREAMING_MODE|SDIO_TASK_AFFINITY|SDIO_RX_STAGING_SLOTS|SDIO_RX_STAGING_PREFER_SRAM|SDIO_RX_SINGLE_COPY|SDIO_TX_ACK_BATCH|SDIO_RX_CHAIN|SDIO_RX_LAZY_CLEAR)[=]' sdkconfig || true
+          grep -qx 'CONFIG_ESP_HOSTED_HOST_SDIO_RX_STREAMING_MODE=y' sdkconfig
+          while read -r line; do
+            case "$line" in CONFIG_ESP_HOSTED_HOST_SDIO_*) grep -qx "$line" sdkconfig || { echo "not applied: $line"; exit 1; } ;; esac
+          done < ci.defaults
+          if grep -E '(eh_host_bus_sdio\.c|eh_sdio_tx_ack\.h|eh_host_port_task\.[ch]):[0-9]+:[0-9]+: warning:' build.log; then
+            echo 'warnings in the changed files'; exit 1
+          fi
+          ls -l build/*.bin
