@@ -3,6 +3,9 @@
 import argparse
 import getpass
 from contextlib import contextmanager
+import hmac
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import re
 import socket
@@ -129,16 +132,75 @@ def report_to_panel(host, port, key, result):
         if read_line(sock) != b"DONE\n":
             raise OSError("Panel did not accept benchmark results")
 
+def serve_peer(bind, control_port, panel_port, key):
+    """Accept a LAN trigger, then measure against the requesting panel only."""
+    lock = threading.Lock()
+
+    def run(host):
+        try:
+            print(f"Test TCP vers {host}:{panel_port} - latence, RX, TX", flush=True)
+            result = measure(host, panel_port, key)
+            print(json.dumps({"panel": host, **result}), flush=True)
+            with stage("Affichage LVGL: transmission des resultats"):
+                report_to_panel(host, panel_port, key, result)
+            print("Resultats transmis a la Waveshare", flush=True)
+        except (OSError, ValueError) as exc:
+            print(f"Test failed for {host}: {exc}", flush=True)
+        finally:
+            lock.release()
+
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(3)
+
+        def reply(self, status):
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+        def do_POST(self):
+            if self.path != "/start":
+                self.reply(404)
+                return
+            supplied = self.headers.get("X-Speedtest-Key", "")
+            if not hmac.compare_digest(supplied.encode(), key.encode()):
+                self.reply(403)
+                return
+            if not lock.acquire(blocking=False):
+                self.reply(409)
+                return
+            try:
+                self.reply(202)
+                threading.Thread(target=run, args=(self.client_address[0],), daemon=True).start()
+            except BaseException:
+                lock.release()
+                raise
+
+    with ThreadingHTTPServer((bind, control_port), Handler) as server:
+        print(f"LAN peer listening at http://{bind}:{control_port}/start", flush=True)
+        server.serve_forever()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("host", help="Panel IP address")
+    parser.add_argument("host", nargs="?")
+    parser.add_argument("--serve", action="store_true", help="Accept start requests from the panel")
     parser.add_argument("--probe", action="store_true", help="Check the panel TCP listener and authentication only")
+    parser.add_argument("--bind", default="0.0.0.0")
+    parser.add_argument("--control-port", type=int, default=5202)
     parser.add_argument("--port", type=int, default=5201)
     parser.add_argument("--runs", type=int, default=3, choices=range(1, 11))
     args = parser.parse_args()
     key = getpass.getpass("LAN speedtest key: ")
     if not re.fullmatch(r"[a-fA-F0-9]{64}", key):
         parser.error("Expected a 64-digit hex key")
+    if args.serve:
+        serve_peer(args.bind, args.control_port, args.port, key)
+        raise SystemExit(0)
+    if not args.host:
+        parser.error("Specify a panel IP or --serve")
     if args.probe:
         try:
             sock, ms = connect(args.host, args.port, key, "P")

@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [legacy, single_copy, v4, v4_lvgl_standard]
+        profile: [legacy, single_copy, v4, v4_lvgl_standard, v4_button]
     steps:
       - uses: actions/checkout@v4
       - name: Compile exact LVGL benchmark and network service
@@ -36,6 +36,9 @@ jobs:
           python3 -c 'import secrets,base64; print("api_encryption_key: " + base64.b64encode(secrets.token_bytes(32)).decode())' >> yaml/secrets.yaml
           if [ "${{ matrix.profile }}" = v4 ]; then
             FILE=yaml/waveshare-lvgl-ortho-v4.yaml
+          elif [ "${{ matrix.profile }}" = v4_button ]; then
+            FILE=yaml/waveshare-lvgl-ortho-v4-button.yaml
+            printf '%s\n' 'lan_speedtest_url: "http://192.0.2.1:5202/start"' >> yaml/secrets.yaml
           elif [ "${{ matrix.profile }}" = v4_lvgl_standard ]; then
             FILE=yaml/waveshare-lvgl-standard-ortho-v4.yaml
           else
@@ -44,7 +47,12 @@ jobs:
               sed -i 's/single_copy: true  # A\/B/single_copy: false # A\/B/' "$FILE"
             fi
           fi
-          ! grep -Eq 'lan_speedtest_url|^http_request:|start_network_bench' "$FILE"
+          if [ "${{ matrix.profile }}" = v4_button ]; then
+            grep -F 'url: !secret lan_speedtest_url' "$FILE"
+            grep -F 'script.execute: start_network_bench' "$FILE"
+          else
+            ! grep -Eq 'lan_speedtest_url|^http_request:|start_network_bench' "$FILE"
+          fi
           esphome config "$FILE"
           esphome compile "$FILE"
           SDK=yaml/.esphome/build/waveshare-ortho-net/sdkconfig.waveshare-ortho-net

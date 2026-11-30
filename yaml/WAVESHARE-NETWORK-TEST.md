@@ -13,8 +13,8 @@ docker run --rm -it --network host \
   python:3.12-slim python /app/lan_speedtest.py 192.168.1.18 --runs 3
 ```
 
-- RX/TX/RTT appear automatically on the dashboard after each verified test. The LVGL bench button is unchanged. There is no panel-initiated network test button.
-- The former HTTP trigger and `--serve` mode have been removed. Stop any previous ortho-speedtest server before use. The direct TCP invocation also works with the previous Python script.
+- RX/TX/RTT appear automatically on the dashboard after each verified test. The LVGL bench button is unchanged. There is no panel-initiated network test button in these profiles.
+- The HTTP trigger is not used by the server-initiated profiles; the optional button variant below supports `--serve`. Stop any previous ortho-speedtest server before use. The direct TCP invocation also works with the previous Python script.
 - Use the same client machine, radio conditions and benchmark profile when comparing devices. No network-engine settings have changed.
 
 ## Benchmark
@@ -26,4 +26,16 @@ No camera is configured. Both YAMLs using graphics Ortho set camera_ram: 0 inste
 
 ## Isolate the graphics engine
 
-Use `waveshare-lvgl-standard-ortho-v4.yaml` to test the same V4 network profile with stock ESPHome LVGL rendering. It omits the lvgl_ortho component, retains the same pinned MIPI DSI driver and three panel framebuffers, and sets rotation: 180 under lvgl. The dashboard, LAN peer, SDIO clock, diagnostics and ACK batching are unchanged. This intentionally changes the graphics path including its SRAM use and rotation/flush behavior; it does not eliminate the LCD or LVGL entirely. Compare three runs with the LVGL bench idle, then optionally repeat under stress. No XIP change in this experiment. All three YAMLs have the same ESPHome device name: use Clean Build Files before switching. If RX remains low, next isolate the display entirely or use the official-driver A/B.
+Use `waveshare-lvgl-standard-ortho-v4.yaml` to test the same V4 network profile with stock ESPHome LVGL rendering. It omits the lvgl_ortho component, retains the same pinned MIPI DSI driver and three panel framebuffers, and sets rotation: 180 under lvgl. The dashboard, LAN peer, SDIO clock, diagnostics and ACK batching are unchanged. This intentionally changes the graphics path including its SRAM use and rotation/flush behavior; it does not eliminate the LCD or LVGL entirely. Compare three runs with the LVGL bench idle, then optionally repeat under stress. No XIP change in this experiment. All four YAMLs have the same ESPHome device name: use Clean Build Files before switching. If RX remains low, next isolate the display entirely or use the official-driver A/B.
+
+## Optional touchscreen / Home Assistant Speedtest button
+
+Use `waveshare-lvgl-ortho-v4-button.yaml` (same graphics and V4 settings as the original). Add `lan_speedtest_url: "http://192.168.1.158:5202/start"` to secrets.yaml, adjusting the Unraid IP if necessary. Only this profile needs that secret. Start the optional authenticated HTTP peer on the LAN machine with `python3 lan_speedtest.py --serve`, or on Unraid:
+
+```sh
+docker run --rm -it --name ortho-speedtest --network host \
+  -v /mnt/user/appdata/ortho-speedtest:/app:ro \
+  python:3.12-slim python /app/lan_speedtest.py --serve
+```
+
+Enter the same 64-hex key. Leave the peer running; press Lancer Speedtest on the Waveshare or Lancer le test reseau in HA. HTTP only triggers the unchanged TCP measurement; duplicate concurrent requests are rejected and failed starts/timeouts are displayed. Keep ports 5201/5202 on the trusted LAN. If using a downloaded script from the server-only revision, refresh it from the branch first. The original profiles still work without the URL, HTTP component or persistent server.
