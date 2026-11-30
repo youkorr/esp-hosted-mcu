@@ -1,7 +1,7 @@
-name: Ortho SDIO V5 RX/TX candidate (ESP32-P4)
+name: Ortho SDIO V6 RX/TX candidate (ESP32-P4)
 on:
   push:
-    branches: [experimental-ortho-sdio-v5]
+    branches: [experimental-ortho-sdio-v6]
   workflow_dispatch:
 permissions:
   contents: read
@@ -19,6 +19,7 @@ jobs:
             memory_value: 1
             slots: 3
             diagnostics: 'false'
+            lazy: 'true'
           - engine: 'y'
             enabled: 'true'
             affinity: split
@@ -27,7 +28,17 @@ jobs:
             memory_value: 1
             slots: 3
             diagnostics: 'true'
-    name: P4 RX engine ${{ matrix.engine }} slots ${{ matrix.slots }} diagnostics ${{ matrix.diagnostics }}
+            lazy: 'true'
+          - engine: 'y'
+            enabled: 'true'
+            affinity: split
+            affinity_value: 2
+            memory: sram_preferred
+            memory_value: 1
+            slots: 3
+            diagnostics: 'true'
+            lazy: 'false'
+    name: P4 RX engine ${{ matrix.engine }} slots ${{ matrix.slots }} diagnostics ${{ matrix.diagnostics }} lazy ${{ matrix.lazy }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     container:
@@ -65,6 +76,7 @@ jobs:
               components: [ortho_rx]
           ortho_rx:
             diagnostics: ${{ matrix.diagnostics }}
+            rx_lazy_clear: ${{ matrix.lazy }}
           logger:
             level: DEBUG
           psram:
@@ -99,6 +111,11 @@ jobs:
           grep -Fx 'CONFIG_PORTALL_P4_SDIO_AFFINITY=${{ matrix.affinity_value }}' "$BUILD/sdkconfig.ortho-rx-diag-ci"
           grep -Fx 'CONFIG_ORTHO_TX_ACK_BATCH=y' "$BUILD/sdkconfig.ortho-rx-diag-ci"
           grep -Fx 'CONFIG_ORTHO_SDIO_RX_CHAIN=4' "$BUILD/sdkconfig.ortho-rx-diag-ci"
+          if [ '${{ matrix.lazy }}' = true ]; then
+            grep -Fx 'CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y' "$BUILD/sdkconfig.ortho-rx-diag-ci"
+          else
+            grep -Fx '# CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR is not set' "$BUILD/sdkconfig.ortho-rx-diag-ci"
+          fi
           grep -Fx 'CONFIG_PORTALL_P4_RX_SRAM=${{ matrix.memory_value }}' "$BUILD/sdkconfig.ortho-rx-diag-ci"
           grep -Fx 'CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS=${{ matrix.slots }}' "$BUILD/sdkconfig.ortho-rx-diag-ci"
           if [ '${{ matrix.engine }}' = y ]; then
@@ -115,4 +132,4 @@ jobs:
           grep -E '^CONFIG_LOG_(DEFAULT_LEVEL|MAXIMUM_LEVEL|VERSION)' "$BUILD/sdkconfig.ortho-rx-diag-ci"
           ELF=$(find ci-p4 -name firmware.elf -print -quit)
           test -n "$ELF"
-          python3 -c 'import sys; data=open(sys.argv[1], "rb").read(); expected=sys.argv[2]=="true"; markers=(b"ortho_rx.sdio", b"affinity=", b"ortho_rx stage=", b"ortho_rx engine=", b"direct_pkts="); assert all((s in data)==expected for s in markers), "Unexpected Ortho RX diagnostic strings in ELF"' "$ELF" '${{ matrix.diagnostics }}'
+          python3 -c 'import sys; data=open(sys.argv[1], "rb").read(); expected=sys.argv[2]=="true"; markers=(b"ortho_rx.sdio", b"affinity=", b"ortho_rx stage=", b"ortho_rx engine=", b"direct_pkts=", b"clr_us="); assert all((s in data)==expected for s in markers), "Unexpected Ortho RX diagnostic strings in ELF"' "$ELF" '${{ matrix.diagnostics }}'

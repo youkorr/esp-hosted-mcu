@@ -1,4 +1,4 @@
-# Ortho SDIO V5 — experimental RX/TX candidate
+# Ortho SDIO V6 — experimental RX/TX candidate
 
 Independent of Portall, LVGL, display controllers, audio and games. The same
 host driver can serve any application using ESP-Hosted Wi-Fi over SDIO on a
@@ -17,7 +17,7 @@ external_components:
   - source:
       type: git
       url: https://github.com/youkorr/esp-hosted-mcu.git
-      ref: experimental-ortho-sdio-v5
+      ref: experimental-ortho-sdio-v6
       path: tools/esphome
     components: [ortho_rx]
     refresh: 0s
@@ -29,6 +29,7 @@ ortho_rx:
   staging_slots: 3
   tx_ack_batch: true
   rx_chain: 4
+  rx_lazy_clear: true
   diagnostics: false
   update_interval: 10s
 ```
@@ -45,6 +46,7 @@ dependency, not a second Wi-Fi driver. Streaming RX is selected automatically.
 | staging_slots | 1–8 | reusable SDIO staging slots; 3 in V2 (experimental) |
 | tx_ack_batch | true / false | batch up to four already queued pure IPv4 TCP ACKs in negotiated SW_AGGR; no timer |
 | rx_chain | 0–16 | V5: after a read, keep reading while the C6 already holds more, at most this many reads in a row, instead of one interrupt per read; 0 is V4 |
+| rx_lazy_clear | true / false | V6: clear the C6's NEW_PACKET interrupt only once it is empty, not before every read; false is V5. Default true when rx_chain is 1 or more, refused with rx_chain 0 |
 | diagnostics | true / false | compile in experimental timing, counters and periodic logs (default false) |
 | update_interval | time | snapshot interval, default 10s |
 
@@ -94,12 +96,36 @@ taken without waiting for an interrupt). Compare the same workload with
 `rx_chain: 0` and `rx_chain: 4`, one change at a time: `SDIO_rx`, `B/read`,
 and video or audio stalls. Not yet measured on hardware.
 
+## V6: no clear on the path the C6 waits on
+
+The C6's 3.1.0 firmware, in the SW_AGGR mode it negotiates, keeps one
+aggregate buffer and waits, blocked, until the P4 has read it before it packs
+the next. Every SDIO command between the C6's announcement and the data read
+therefore keeps it waiting. V5 still cleared the NEW_PACKET interrupt there:
+read the interrupt and length registers, clear, then read the data.
+
+V6 leaves NEW_PACKET set while data keeps coming. It is cleared only when the
+length register reads zero, followed by one more look, so a packet the C6
+queued around the clear is read rather than missed; the task sleeps only after
+a look that follows the last clear. The throttle bits are still cleared as soon
+as they are seen. One command less on every aggregate's critical path, and the
+end-of-burst clear runs while the C6 packs. Nothing changes on the C6 or on the
+wire. `rx_lazy_clear: false` is V5 exactly.
+
+With `diagnostics: true`, the `ortho_rx.sdio` read line also gives
+`wait_n=`/`wait_us=` (interrupt waits and the time slept in them),
+`reg_n=`/`reg_us=` (register reads) and `clr_n=`/`clr_us=` (interrupt clears),
+beside `us=` (the data reads alone). Together they split the read task's time,
+which V5 could not. Compare with the speedtest, one change at a time:
+`rx_lazy_clear: false` then `true`, `rx_chain: 4` both times. Not yet measured
+on hardware.
+
 ## Native ESP-IDF
 
 The underlying driver can already be used without ESPHome. Pin the
 espressif/esp_hosted dependency to Git repository
 https://github.com/youkorr/esp-hosted-mcu.git at
-2524ccd167658ea2c11139cbb9042dea203be9fb (use a project-local dependency
+a6589d3ae5d36affa0c9eb171c0c752a031c8dbd (use a project-local dependency
 override if another component requests the registry version).
 Use an existing ESP-Hosted SDIO streaming example/configuration and set:
 
@@ -111,6 +137,7 @@ CONFIG_PORTALL_P4_RX_SRAM=1
 CONFIG_ESP_HOSTED_HOST_SDIO_RX_STAGING_SLOTS=3
 CONFIG_ORTHO_TX_ACK_BATCH=y
 CONFIG_ORTHO_SDIO_RX_CHAIN=4
+CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR=y
 # CONFIG_ORTHO_RX_DIAGNOSTICS is not set
 ```
 

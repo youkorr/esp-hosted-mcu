@@ -22,6 +22,9 @@ class OrthoRx : public PollingComponent {
 #if defined(CONFIG_ORTHO_SDIO_RX_CHAIN) && CONFIG_ORTHO_SDIO_RX_CHAIN > 0
     ESP_LOGCONFIG("ortho_rx", "Ortho SDIO V5: up to %d chained RX reads", CONFIG_ORTHO_SDIO_RX_CHAIN);
 #endif
+#if defined(CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR) && CONFIG_ORTHO_SDIO_RX_LAZY_CLEAR
+    ESP_LOGCONFIG("ortho_rx", "Ortho SDIO V6: NEW_PACKET cleared only when the C6 is empty");
+#endif
 #if defined(CONFIG_ORTHO_RX_DIAGNOSTICS) && CONFIG_ORTHO_RX_DIAGNOSTICS
     ESP_LOGCONFIG("ortho_rx", "Ortho RX diagnostics (native ESPHome)");
 #endif
