@@ -18,12 +18,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+          path: esp_hosted
       - name: Configure independent P4 iperf SPI-FD comparison
         shell: bash
         run: |
           . /opt/esp/idf/export.sh
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          cd examples/wifi/iperf/mcu_host
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/esp_hosted"
+          cd esp_hosted/examples/wifi/iperf/mcu_host
           cat sdkconfig.defaults sdkconfig.defaults.esp32p4 > sdkconfig.ortho
           cat >> sdkconfig.ortho <<'EOF'
           CONFIG_SLAVE_IDF_TARGET_ESP32C6=y
@@ -71,7 +72,7 @@ jobs:
         shell: bash
         run: |
           . /opt/esp/idf/export.sh
-          cd examples/wifi/iperf/mcu_host
+          cd esp_hosted/examples/wifi/iperf/mcu_host
           idf.py build
           idf.py size
           python -c 'import pathlib,sys; data=pathlib.Path("build/iperf.elf").read_bytes(); assert (b"Ortho RX SPI-FD: core0" in data)==(sys.argv[1]=="ortho")' '${{ matrix.profile }}'
