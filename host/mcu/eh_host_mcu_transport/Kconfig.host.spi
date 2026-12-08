@@ -8,6 +8,18 @@
 if ESP_HOSTED_HOST_TRANSPORT_BUS_SPI
 	menu "SPI Configuration"
 
+	config ORTHO_RX_SPI_FD
+		bool "Experimental Ortho RX SPI full-duplex profile"
+		depends on IDF_TARGET_ESP32P4 && !FREERTOS_UNICORE
+		default n
+		help
+		  Pin the SPI and Wi-Fi handoff workers to core 0 and prefer
+		  internal DMA RAM for the reusable RX staging buffer, with an
+		  advisory 96 KiB free-space guard and fallback to the stock allocator.
+		  SPI already copies STA/AP payloads once; preserve that ownership
+		  path, queue ordering, transaction sizes and wire protocol.
+		  Opt-in comparison only; not hardware-qualified.
+
 	choice ESP_HOSTED_HOST_SPI_CONTROLLER
 		bool "SPI controller to use"
 		default ESP_HOSTED_HOST_SPI_CONTROLLER_HSPI
