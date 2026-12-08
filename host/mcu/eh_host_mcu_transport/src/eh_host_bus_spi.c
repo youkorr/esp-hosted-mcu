@@ -32,6 +32,9 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_memory_utils.h"
+#if CONFIG_ORTHO_RX_SPI_FD
+#include "esp_heap_caps.h"
+#endif
 #include "eh_host_port_dma.h"
 #include "eh_host_port_idf_ver.h"
 
@@ -46,6 +49,24 @@ static inline void *eh_spi_dma_alloc_zero(size_t n)
     void *p = eh_host_port_dma_alloc_aligned(aligned, HOSTED_MEM_ALIGNMENT);
     if (p) memset(p, 0, aligned);
     return p;
+}
+
+/* Same conservative placement policy as Ortho SDIO, only for the reusable
+ * SPI RX DMA buffer. Do not lend that buffer to the network stack. */
+static void *eh_spi_rx_dma_alloc_zero(size_t n)
+{
+#if CONFIG_ORTHO_RX_SPI_FD
+    const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
+    size_t aligned = (n + HOSTED_MEM_ALIGNMENT - 1u) & ~(size_t)(HOSTED_MEM_ALIGNMENT - 1u);
+    if (heap_caps_get_free_size(caps) >= 96u * 1024u + aligned) {
+        void *p = heap_caps_aligned_alloc(HOSTED_MEM_ALIGNMENT, aligned, caps);
+        if (p) {
+            memset(p, 0, aligned);
+            return p;
+        }
+    }
+#endif
+    return eh_spi_dma_alloc_zero(n);
 }
 
 #ifdef CONFIG_IDF_TARGET_ESP32
@@ -504,11 +525,17 @@ int eh_host_bus_init(void)
         .fn = eh_spi_rx_task, .arg = NULL,
         .stack_bytes = EH_SPI_TASK_STACK, .priority = EH_SPI_TASK_PRIO,
         .name = "eh_spi_rx",
+#if CONFIG_ORTHO_RX_SPI_FD
+        .flags = EH_HOST_PORT_TASK_CORE0,
+#endif
     };
     eh_host_port_task_create_cfg_t wcfg = {
         .fn = eh_spi_wifi_rx_task, .arg = NULL,
         .stack_bytes = EH_SPI_TASK_STACK, .priority = EH_SPI_TASK_PRIO,
         .name = "eh_spi_wifi_rx",
+#if CONFIG_ORTHO_RX_SPI_FD
+        .flags = EH_HOST_PORT_TASK_CORE0,
+#endif
     };
 
     /* Acquire in order; any failure jumps to the matching rung of the
@@ -533,8 +560,12 @@ int eh_host_bus_init(void)
     /* RX DMA buffer up front (before the task) so an alloc failure fails bring-up
      * cleanly instead of making the joinable rx task self-exit and orphan its
      * handle. Freed in deinit. */
-    s_rx_buf = (uint8_t *)eh_spi_dma_alloc_zero(EH_SPI_MAX_BUF);
+    s_rx_buf = (uint8_t *)eh_spi_rx_dma_alloc_zero(EH_SPI_MAX_BUF);
     if (!s_rx_buf)                        goto fail_tx_dummy;
+#if CONFIG_ORTHO_RX_SPI_FD
+    ESP_LOGI(TAG, "Ortho RX SPI-FD: core0, RX DMA %s",
+             esp_ptr_internal(s_rx_buf) ? "SRAM" : "external");
+#endif
 
     if (eh_spi_peripheral_init() != 0)  { eh_spi_transport_failed(); goto fail_rx_buf; }
     if (eh_spi_gpio_isr_install() != 0) { eh_spi_transport_failed(); goto fail_peripheral; }
