@@ -1,0 +1,79 @@
+name: Ortho RX SPI-FD Elecrow compile comparison
+on:
+  push:
+    branches: [experimental-ortho-rx-spi-fd]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  p4-spi:
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [reference, ortho]
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.1.1
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Configure independent P4 iperf SPI-FD comparison
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cd examples/wifi/iperf/mcu_host
+          cat sdkconfig.defaults sdkconfig.defaults.esp32p4 > sdkconfig.ortho
+          cat >> sdkconfig.ortho <<'EOF'
+          CONFIG_SLAVE_IDF_TARGET_ESP32C6=y
+          CONFIG_ESP_HOSTED_CP_TARGET_ESP32C6=y
+          CONFIG_ESP_HOSTED_HOST_TRANSPORT_BUS_SPI=y
+          CONFIG_ESP_HOSTED_HOST_SPI_MOSI_GPIO=7
+          CONFIG_ESP_HOSTED_HOST_SPI_MISO_GPIO=9
+          CONFIG_ESP_HOSTED_HOST_SPI_CLK_GPIO=15
+          CONFIG_ESP_HOSTED_HOST_SPI_CS_GPIO=14
+          CONFIG_ESP_HOSTED_HOST_DATA_READY_GPIO=10
+          CONFIG_ESP_HOSTED_HOST_HANDSHAKE_GPIO=11
+          CONFIG_ESP_HOSTED_HOST_RESET_GPIO=2
+          CONFIG_ESP_HOSTED_HOST_SPI_CLK_MHZ=26
+          CONFIG_SPIRAM=y
+          CONFIG_SPIRAM_MODE_HEX=y
+          CONFIG_SPIRAM_SPEED_200M=y
+          CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+          CONFIG_ESP32P4_REV_MIN_1=y
+          CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+          CONFIG_EH_HOST_PORT_DMA_PREFER_SPIRAM=y
+          EOF
+          # Remove conflicting C5 selection inherited from the example.
+          sed -i '/^CONFIG_SLAVE_IDF_TARGET_ESP32C5=/d; /^CONFIG_ESP_HOSTED_CP_TARGET_ESP32C5=/d' sdkconfig.ortho
+          if [ '${{ matrix.profile }}' = ortho ]; then
+            echo CONFIG_ORTHO_RX_SPI_FD=y >> sdkconfig.ortho
+          else
+            echo '# CONFIG_ORTHO_RX_SPI_FD is not set' >> sdkconfig.ortho
+          fi
+          idf.py -D SDKCONFIG_DEFAULTS=sdkconfig.ortho set-target esp32p4
+          grep -Fx CONFIG_ESP_HOSTED_CP_TARGET_ESP32C6=y sdkconfig
+          grep -Fx CONFIG_ESP_HOSTED_HOST_TRANSPORT_BUS_SPI=y sdkconfig
+          for pair in MOSI:7 MISO:9 CLK:15 CS:14; do
+            grep -Fx "CONFIG_ESP_HOSTED_HOST_SPI_${pair%:*}_GPIO=${pair#*:}" sdkconfig
+          done
+          grep -Fx CONFIG_ESP_HOSTED_HOST_HANDSHAKE_GPIO=11 sdkconfig
+          grep -Fx CONFIG_ESP_HOSTED_HOST_DATA_READY_GPIO=10 sdkconfig
+          grep -Fx CONFIG_ESP_HOSTED_HOST_RESET_GPIO=2 sdkconfig
+          grep -Fx CONFIG_ESP_HOSTED_HOST_SPI_CLK_MHZ=26 sdkconfig
+          if [ '${{ matrix.profile }}' = ortho ]; then
+            grep -Fx CONFIG_ORTHO_RX_SPI_FD=y sdkconfig
+          else
+            grep -Fx '# CONFIG_ORTHO_RX_SPI_FD is not set' sdkconfig
+          fi
+      - name: Build and verify profile
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          cd examples/wifi/iperf/mcu_host
+          idf.py build
+          idf.py size
+          python -c 'import pathlib,sys; data=pathlib.Path("build/iperf.elf").read_bytes(); assert (b"Ortho RX SPI-FD: core0" in data)==(sys.argv[1]=="ortho")' '${{ matrix.profile }}'
+      # Compile-only until board, reset polarity and CP protocol are verified.
+      # No flash binaries distributed or C6 firmware modified by this workflow.
