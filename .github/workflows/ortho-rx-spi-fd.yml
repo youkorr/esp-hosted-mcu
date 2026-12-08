@@ -29,6 +29,7 @@ jobs:
           cat >> sdkconfig.ortho <<'EOF'
           CONFIG_SLAVE_IDF_TARGET_ESP32C6=y
           CONFIG_ESP_HOSTED_CP_TARGET_ESP32C6=y
+          CONFIG_ESP_HOSTED_P4_DEV_BOARD_NONE=y
           CONFIG_ESP_HOSTED_HOST_TRANSPORT_BUS_SPI=y
           CONFIG_ESP_HOSTED_HOST_SPI_MOSI_GPIO=7
           CONFIG_ESP_HOSTED_HOST_SPI_MISO_GPIO=9
@@ -54,7 +55,9 @@ jobs:
             echo '# CONFIG_ORTHO_RX_SPI_FD is not set' >> sdkconfig.ortho
           fi
           idf.py -D SDKCONFIG_DEFAULTS=sdkconfig.ortho set-target esp32p4
+          grep -E '^CONFIG_(ESP_HOSTED_(P4_DEV_BOARD|CP_TARGET|HOST_(TRANSPORT_BUS|SPI|RESET_GPIO|HANDSHAKE_GPIO|DATA_READY_GPIO))|ORTHO_RX_SPI_FD|EH_HOST_PORT_DMA_PREFER_SPIRAM)' sdkconfig
           grep -Fx CONFIG_ESP_HOSTED_CP_TARGET_ESP32C6=y sdkconfig
+          grep -Fx CONFIG_ESP_HOSTED_P4_DEV_BOARD_NONE=y sdkconfig
           grep -Fx CONFIG_ESP_HOSTED_HOST_TRANSPORT_BUS_SPI=y sdkconfig
           for pair in MOSI:7 MISO:9 CLK:15 CS:14; do
             grep -Fx "CONFIG_ESP_HOSTED_HOST_SPI_${pair%:*}_GPIO=${pair#*:}" sdkconfig
