@@ -320,6 +320,53 @@ static uint8_t *reg_buf = NULL;
 static uint8_t  *sdio_tx_aggr_buf = NULL;
 static uint32_t  sdio_tx_aggr_cap = 0;
 
+/* Test 02: one writer owns these counters; the sampler reads atomically.
+ * Durations include scheduling/lock waits, not CPU cycles. Wrapping totals.
+ * Index: bytes, batches, frames, pack_us, credit_us, write_us, failures,
+ * scratch placement (0=none, 1=internal, 2=external), scratch capacity,
+ * streaming iterations (indicates legacy path, not successful writes). */
+static _Atomic uint32_t ortho_tx_diag[10];
+
+/* Independent counters: successful stream bytes, frames, failures, alloc
+ * failures, prep/lock/credit/write us, credit failures, write retry errors,
+ * internal/external send buffers, RX ring waits/us/drops, RX read errors.
+ * Timing is wall time, not CPU utilization. No per-frame log or allocation. */
+static _Atomic uint32_t ortho_diag03[16];
+
+void portall_ortho_diag03_snapshot(uint32_t out[16])
+{
+    for (unsigned i = 0; i < 16; ++i)
+        out[i] = atomic_load(&ortho_diag03[i]);
+}
+
+
+void portall_ortho_tx_snapshot(uint32_t out[10])
+{
+    for (unsigned i = 0; i < 10; ++i)
+        out[i] = atomic_load(&ortho_tx_diag[i]);
+}
+
+static uint8_t *ortho_tx_scratch_alloc(uint32_t cap)
+{
+    const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
+    const size_t reserve = 96u * 1024u;
+    size_t free_bytes = heap_caps_get_free_size(caps);
+    uint8_t *buf = NULL;
+    if (free_bytes >= reserve && cap <= free_bytes - reserve)
+        buf = heap_caps_aligned_alloc(HOSTED_MEM_ALIGNMENT, cap, caps);
+    if (!buf)
+        buf = eh_host_port_dma_alloc_aligned(cap, HOSTED_MEM_ALIGNMENT);
+    if (buf) {
+        atomic_store(&ortho_tx_diag[7], esp_ptr_internal(buf) ? 1u : 2u);
+        atomic_store(&ortho_tx_diag[8], cap);
+        ESP_LOGI(TAG, "Ortho TX scratch %s capacity=%lu dma_free=%u",
+                 esp_ptr_internal(buf) ? "SRAM" : "external",
+                 (unsigned long)cap,
+                 (unsigned)heap_caps_get_free_size(caps));
+    }
+    return buf;
+}
+
 #if EH_HOST_PORT_SDIO_USE_MEMPOOL
 static struct hosted_mempool *buf_mp_g;
 #endif
@@ -577,6 +624,8 @@ static void bus_deinit_internal(void *bus_handle)
 		eh_host_port_dma_free(sdio_tx_aggr_buf);
 		sdio_tx_aggr_buf = NULL;
 		sdio_tx_aggr_cap = 0;
+        atomic_store(&ortho_tx_diag[7], 0);
+        atomic_store(&ortho_tx_diag[8], 0);
 	}
 
 #if defined(USE_DRIVER_LOCK)
@@ -815,7 +864,13 @@ static int sdio_is_write_buffer_available(uint32_t buf_needed)
 				ESP_LOGV(TAG, "Retry get write buffers %d", retry);
 				retry--;
 
-				eh_host_port_task_delay_us(interval_us);
+                /* The single TX worker owns the credit cache. The caller
+                 * holds the bus lock; release only for backoff, never for a
+                 * register access or the credited write. RX can drain now.
+                 * Reacquire on every path before returning to the caller. */
+                SDIO_DRV_UNLOCK();
+                eh_host_port_task_delay_us(interval_us);
+                SDIO_DRV_LOCK();
 				if (interval_us < MAX_BUFF_FETCH_PERIODICITY) {
 					interval_us += 400;
 				}
@@ -951,7 +1006,7 @@ static void sdio_tx_aggregate_iter(void)
 	int pkt_prio = -1;
 
 	if (!sdio_tx_aggr_buf) {
-		sdio_tx_aggr_buf = eh_host_port_dma_alloc_aligned(cap, HOSTED_MEM_ALIGNMENT);
+		sdio_tx_aggr_buf = ortho_tx_scratch_alloc(cap);
 		assert(sdio_tx_aggr_buf);
 		sdio_tx_aggr_cap = cap;
 	}
@@ -960,6 +1015,7 @@ static void sdio_tx_aggregate_iter(void)
 	if (!s_running)
 		return;
 
+    int64_t pack_start = esp_timer_get_time();
 	/* Pack: strict priority; inspect queue head first so fit/flush decisions
 	 * are made before dequeue, matching the Linux host design. */
 	while (aggr_len < cap) {
@@ -1036,7 +1092,9 @@ static void sdio_tx_aggregate_iter(void)
 	if (!aggr_len)
 		return;
 
+    atomic_fetch_add(&ortho_tx_diag[3], (uint32_t)(esp_timer_get_time() - pack_start));
 	for (;;) {
+        int64_t credit_start = esp_timer_get_time();
 		uint32_t buf_needed = (aggr_len + cap - 1) / cap;   /* == 1 by construction */
 		int wait_ms = has_ctrl ? SDIO_AGGR_CREDIT_WAIT_CTRL_MS : SDIO_AGGR_CREDIT_WAIT_BULK_MS;
 		int got = BUFFER_UNAVAILABLE;
@@ -1064,7 +1122,9 @@ static void sdio_tx_aggregate_iter(void)
 				waited_us += 1000u;
 			}
 		}
+        atomic_fetch_add(&ortho_tx_diag[4], (uint32_t)(esp_timer_get_time() - credit_start));
 		if (got != BUFFER_AVAILABLE) {
+            atomic_fetch_add(&ortho_tx_diag[6], 1);
 			sdio_aggr_credit_timeouts++;
 #if ESP_PKT_STATS
 			pkt_stats.tx_credit_stalls++;
@@ -1081,6 +1141,7 @@ static void sdio_tx_aggregate_iter(void)
 		}
 		sdio_aggr_credit_timeouts = 0;
 
+        int64_t write_start = esp_timer_get_time();
 		SDIO_DRV_LOCK();
 		{
 			uint8_t *pos = sdio_tx_aggr_buf;
@@ -1100,6 +1161,8 @@ static void sdio_tx_aggregate_iter(void)
 					if (++retries < MAX_SDIO_WRITE_RETRY)
 						continue;
 					SDIO_DRV_UNLOCK();
+                    atomic_fetch_add(&ortho_tx_diag[5], (uint32_t)(esp_timer_get_time() - write_start));
+                    atomic_fetch_add(&ortho_tx_diag[6], 1);
 					sdio_link_failed("SDIO aggr: unrecoverable write failure");
 					return;
 				}
@@ -1110,6 +1173,10 @@ static void sdio_tx_aggregate_iter(void)
 			sdio_tx_buf_count = sdio_tx_buf_count % ESP_TX_BUFFER_MAX;
 		}
 		SDIO_DRV_UNLOCK();
+        atomic_fetch_add(&ortho_tx_diag[5], (uint32_t)(esp_timer_get_time() - write_start));
+        atomic_fetch_add(&ortho_tx_diag[0], aggr_len);
+        atomic_fetch_add(&ortho_tx_diag[1], 1);
+        atomic_fetch_add(&ortho_tx_diag[2], nframes);
 		break;
 	}
 }
@@ -1131,6 +1198,8 @@ static void sdio_write_streaming_iter(void)
 	uint32_t buf_needed;
 	uint8_t tx_needed = 1;
 	uint8_t flag = 0;
+    bool sent = false;
+    int64_t prep_start, lock_start, credit_start, write_start;
 
 	tx_needed = 1;
 	buf_handle = (interface_buffer_handle_t){0};
@@ -1153,6 +1222,7 @@ static void sdio_write_streaming_iter(void)
 	if (!tx_needed) {
 		return;
 	}
+    prep_start = esp_timer_get_time();
 	len = buf_handle.payload_len;
 	flag = buf_handle.flags;
 
@@ -1174,6 +1244,7 @@ static void sdio_write_streaming_iter(void)
 		}
 
 		if (!sendbuf) {
+            atomic_fetch_add(&ortho_diag03[3], 1);
 			if (!mempool_oom_logged) {
 				ESP_LOGW(TAG, "mempool OOM start (TX)");
 				mempool_oom_logged = true;
@@ -1186,6 +1257,7 @@ static void sdio_write_streaming_iter(void)
 			goto done;
 		}
 
+        atomic_fetch_add(&ortho_diag03[esp_ptr_internal(sendbuf) ? 10 : 11], 1);
 		/* Zerocopy path doesn't touch the pool — only signal OOM-end on non-zcopy. */
 		if (!buf_handle.payload_zcopy && mempool_oom_logged) {
 			ESP_LOGW(TAG, "mempool OOM end");
@@ -1234,10 +1306,16 @@ static void sdio_write_streaming_iter(void)
 		buf_needed = (len + sizeof(struct esp_payload_header) + ESP_RX_BUFFER_SIZE - 1)
 			/ ESP_RX_BUFFER_SIZE;
 
+        atomic_fetch_add(&ortho_diag03[4], (uint32_t)(esp_timer_get_time() - prep_start));
+        lock_start = esp_timer_get_time();
 		SDIO_DRV_LOCK();
+        atomic_fetch_add(&ortho_diag03[5], (uint32_t)(esp_timer_get_time() - lock_start));
+        credit_start = esp_timer_get_time();
 
 		ret = sdio_is_write_buffer_available(buf_needed);
+        atomic_fetch_add(&ortho_diag03[6], (uint32_t)(esp_timer_get_time() - credit_start));
 		if (ret != BUFFER_AVAILABLE) {
+            atomic_fetch_add(&ortho_diag03[8], 1);
 			ESP_LOGV(TAG, "no SDIO write buffers on slave device");
 #if ESP_PKT_STATS
 			if (payload_header->if_type == ESP_STA_IF)
@@ -1253,6 +1331,7 @@ static void sdio_write_streaming_iter(void)
 
 		len_to_send = 0;
 		retries = 0;
+        write_start = esp_timer_get_time();
 		do {
 			len_to_send = data_left;
 
@@ -1267,6 +1346,7 @@ static void sdio_write_streaming_iter(void)
 				pos, len_to_send, ACQUIRE_LOCK);
 #endif
 			if (ret) {
+                atomic_fetch_add(&ortho_diag03[9], 1);
 				ESP_LOGE(TAG, "%s: %d: Failed to send data: %d %ld %ld", __func__,
 					retries, ret, len_to_send, data_left);
 				retries++;
@@ -1275,6 +1355,7 @@ static void sdio_write_streaming_iter(void)
 					continue;
 				} else {
 					SDIO_DRV_UNLOCK();
+                    atomic_fetch_add(&ortho_diag03[7], (uint32_t)(esp_timer_get_time() - write_start));
 					sdio_link_failed("Unrecoverable host sdio state");
 					goto done;
 				}
@@ -1284,6 +1365,10 @@ static void sdio_write_streaming_iter(void)
 			pos += len_to_send;
 		} while (data_left);
 
+        atomic_fetch_add(&ortho_diag03[7], (uint32_t)(esp_timer_get_time() - write_start));
+        atomic_fetch_add(&ortho_diag03[0], (uint32_t)len + sizeof(struct esp_payload_header));
+        atomic_fetch_add(&ortho_diag03[1], 1);
+        sent = true;
 		sdio_tx_buf_count += buf_needed;
 		sdio_tx_buf_count = sdio_tx_buf_count % ESP_TX_BUFFER_MAX;
 
@@ -1295,6 +1380,8 @@ static void sdio_write_streaming_iter(void)
 unlock_done:
 		SDIO_DRV_UNLOCK();
 done:
+        if (!sent)
+            atomic_fetch_add(&ortho_diag03[2], 1);
 		if (len && !buf_handle.payload_zcopy) {
 			EH_HOST_PORT_FREE_PTR_WITH_FUNC(buf_handle.free_buf_handle, buf_handle.priv_buffer_handle);
 		}
@@ -1314,6 +1401,7 @@ static void sdio_write_task(void *pvParameters)
 			continue;
 		}
 
+        atomic_fetch_add(&ortho_tx_diag[9], 1);
 		sdio_write_streaming_iter();
 	}
 }
@@ -2077,11 +2165,13 @@ static void sdio_read_task(void *pvParameters)
 #if defined(CONFIG_ORTHO_RX_DIAGNOSTICS) && CONFIG_ORTHO_RX_DIAGNOSTICS
             int64_t start = esp_timer_get_time();
             slot_wait++;
+            atomic_fetch_add(&ortho_diag03[12], 1);
 #endif
 		    while (s_running && double_buf.count > 0)
 			    eh_host_port_sem_wait_ms(sem_double_buf_free, EH_HOST_PORT_WAIT_FOREVER);
 #if defined(CONFIG_ORTHO_RX_DIAGNOSTICS) && CONFIG_ORTHO_RX_DIAGNOSTICS
             portall_p4_time(&slot_us, &slot_max, start);
+            atomic_fetch_add(&ortho_diag03[13], (uint32_t)(esp_timer_get_time() - start));
 #endif
         }
 		if (!s_running) {
@@ -2139,6 +2229,7 @@ static void sdio_read_task(void *pvParameters)
 		if (unlikely(ret)) {
 #if defined(CONFIG_ORTHO_RX_DIAGNOSTICS) && CONFIG_ORTHO_RX_DIAGNOSTICS
 			errors++;
+            atomic_fetch_add(&ortho_diag03[15], 1);
 #endif
 			/* The slave keeps the bytes of a failed read, so the count stays.
 			 * A re-read does not clear the bus; only a reset does. */
@@ -2183,11 +2274,13 @@ static void sdio_read_task(void *pvParameters)
 #if defined(CONFIG_ORTHO_RX_DIAGNOSTICS) && CONFIG_ORTHO_RX_DIAGNOSTICS
             int64_t start = esp_timer_get_time();
             slot_wait++;
+            atomic_fetch_add(&ortho_diag03[12], 1);
 #endif
 		    while (s_running && double_buf.count >= EH_HOST_PORT_SDIO_RX_STAGING_SLOTS - 1 && waits-- > 0)
 			    eh_host_port_sem_wait_ms(sem_double_buf_free, SDIO_RX_SLOT_WAIT_MS);
 #if defined(CONFIG_ORTHO_RX_DIAGNOSTICS) && CONFIG_ORTHO_RX_DIAGNOSTICS
             portall_p4_time(&slot_us, &slot_max, start);
+            atomic_fetch_add(&ortho_diag03[13], (uint32_t)(esp_timer_get_time() - start));
 #endif
         }
 
@@ -2209,6 +2302,7 @@ static void sdio_read_task(void *pvParameters)
 		} else {
 #if defined(CONFIG_ORTHO_RX_DIAGNOSTICS) && CONFIG_ORTHO_RX_DIAGNOSTICS
 			drops++;
+            atomic_fetch_add(&ortho_diag03[14], 1);
 #endif
 			sdio_rx_free_buffer(rxbuff);
 #if EH_HOST_PORT_SDIO_HOST_RX_MODE != EH_HOST_PORT_SDIO_HOST_STREAMING_MODE
